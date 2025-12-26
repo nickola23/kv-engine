@@ -5,7 +5,7 @@ import (
 	"KVengine-NASP/pkg/types"
 )
 
-// Validate checks the configuration for correctness and returns an error if invalid.
+// Validate checks the configuration for correctness and returns an error if invalid
 func (c Config) Validate() error {
 	op := "config.validate"
 

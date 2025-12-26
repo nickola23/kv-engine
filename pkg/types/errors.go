@@ -1,3 +1,4 @@
+// This is error model that we will entirely use in project, no other errors should be thrown
 package types
 
 type ErrorCode string
@@ -38,7 +39,7 @@ func (e *EngineError) Unwrap() error {
 	return e.Err
 }
 
-// Creates a new EngineError
+// Creates a new Error
 func New(code ErrorCode, op string, err error) error {
 	return &EngineError{
 		Code: code,
