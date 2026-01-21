@@ -7,20 +7,13 @@ import (
 
 // Probabilistic data structure for membership checks.
 type BloomFilter struct {
-	// Total number of bits in the bitset
 	bitCount uint64
-
-	// Number of hash functions
 	hashFunctionCount uint64
-
-	// Bitset storing hashed values
 	bitset []byte
-
-	// Seeds used for hash function diversification
 	hashSeeds []uint64
 }
 
-// Creates a new BloomFilter using expected number of elements and false positive probability.
+// Creates a new Bloom Filter using expected number of elements and false positive probability.
 func NewBloomFilter(expectedElements uint64, falsePositiveRate float64) (*BloomFilter, error) {
 	if expectedElements == 0 || falsePositiveRate <= 0 || falsePositiveRate >= 1 {
 		return nil, types.New(types.ErrInvalidConfig, "bloom.new", nil)
@@ -45,7 +38,7 @@ func NewBloomFilter(expectedElements uint64, falsePositiveRate float64) (*BloomF
 	}, nil
 }
 
-// Inserts a key into the BloomFilter.
+// Inserts a key into the Bloom Filter.
 func (bloomFilter *BloomFilter) Add(key []byte) {
 	for index := uint64(0); index < bloomFilter.hashFunctionCount; index++ {
 		hashValue := hash64(key, bloomFilter.hashSeeds[index]) % bloomFilter.bitCount
@@ -53,7 +46,7 @@ func (bloomFilter *BloomFilter) Add(key []byte) {
 	}
 }
 
-// Checks if a key might exist in the BloomFilter.
+// Checks if a key might exist in the Bloom Filter.
 // Returns 1 if it might exist, 0 if it definitely does not.
 func (bloomFilter *BloomFilter) MightContain(key []byte) bool {
 	for index := uint64(0); index < bloomFilter.hashFunctionCount; index++ {
@@ -79,8 +72,8 @@ func (bloomFilter *BloomFilter) getBit(position uint64) bool {
 	return bloomFilter.bitset[byteIndex]&(1<<bitIndex) != 0
 }
 
-// Converts the BloomFilter into a binary representation. Layout:
-// [8 bytes bitCount][8 bytes hashFunctionCount][bitset...]
+// Converts the Bloom Filter into a binary representation.
+// Layout:[8 bytes bitCount][8 bytes hashFunctionCount][bitset...]
 func (bloomFilter *BloomFilter) Serialize() []byte {
 	buffer := make([]byte, 16+len(bloomFilter.bitset))
 
@@ -91,7 +84,7 @@ func (bloomFilter *BloomFilter) Serialize() []byte {
 	return buffer
 }
 
-// Reconstructs a BloomFilter from its binary form.
+// Reconstructs a Bloom Filter from its binary form.
 func DeserializeBloom(data []byte) (*BloomFilter, error) {
 	if len(data) < 16 {
 		return nil, types.New(types.ErrCorruptedData, "bloom.deserialize", nil)

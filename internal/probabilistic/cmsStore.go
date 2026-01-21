@@ -1,0 +1,75 @@
+package probabilistic
+
+import (
+	"fmt"
+	"KVengine-NASP/pkg/types"
+)
+
+// Manages multiple named Count-Min Sketch instances.
+type CMSStore struct {
+	filters map[string]*CountMinSketch
+}
+
+// Creates an empty Count-Min Sketch store.
+func NewCMSStore() *CMSStore {
+	return &CMSStore{
+		filters: make(map[string]*CountMinSketch),
+	}
+}
+
+// Creates a new Count-Min Sketch instance with provided parameters:
+// - epsilon: error bound in parts per million
+// - delta: probability bound in parts per million
+func (store *CMSStore) Create(name string, parameters map[string]int) error {
+	if _, exists := store.filters[name]; exists {
+		return types.New(types.ErrInvalidConfig, "cms.create", fmt.Errorf("cms filter with name '%s' already exists", name))
+	}
+
+	epsilonParam, exists := parameters["epsilon"]
+	if !exists || epsilonParam <= 0 {
+		return types.New(types.ErrInvalidConfig, "cms.create", nil)
+	}
+
+	deltaParam, exists := parameters["delta"]
+	if !exists || deltaParam <= 0 {
+		return types.New(types.ErrInvalidConfig, "cms.create", nil)
+	}
+
+	epsilon := float64(epsilonParam) / 1_000_000.0
+	delta := float64(deltaParam) / 1_000_000.0
+
+	cms, err := NewCountMinSketch(epsilon, delta)
+	if err != nil {
+		return err
+	}
+
+	store.filters[name] = cms
+	return nil
+}
+
+// Deletes a Count-Min Sketch instance by name.
+func (store *CMSStore) Delete(name string) error {
+	delete(store.filters, name)
+	return nil
+}
+
+// Inserts data into the specified Count-Min Sketch.
+func (store *CMSStore) Add(name string, data []byte) error {
+	cms, exists := store.filters[name]
+	if !exists {
+		return types.New(types.ErrKeyNotFound, "cms.add", nil)
+	}
+
+	cms.Add(data)
+	return nil
+}
+
+// Returns the estimated frequency of data from the specified Count-Min Sketch.
+func (store *CMSStore) Query(name string, data []byte) (uint64, error) {
+	cms, exists := store.filters[name]
+	if !exists {
+		return 0, types.New(types.ErrKeyNotFound, "cms.query", nil)
+	}
+
+	return cms.Estimate(data), nil
+}

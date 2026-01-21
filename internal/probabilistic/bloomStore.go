@@ -1,13 +1,16 @@
 package probabilistic
 
-import "KVengine-NASP/pkg/types"
+import (
+	"fmt"
+	"KVengine-NASP/pkg/types"
+)
 
-// Manages multiple named Bloom Filter instances in memory.
+// Manages multiple named Bloom Filter instances.
 type BloomStore struct {
 	filters map[string]*BloomFilter
 }
 
-// Creates and initializes an empty BloomStore.
+// Creates an empty Bloom Store.
 func NewBloomStore() *BloomStore {
 	return &BloomStore{
 		filters: make(map[string]*BloomFilter),
@@ -18,6 +21,10 @@ func NewBloomStore() *BloomStore {
 // - expected: expected number of elements
 // - false_positive_ppm: false positive probability in parts per million
 func (store *BloomStore) Create(name string, parameters map[string]int) error {
+	if _, exists := store.filters[name]; exists {
+		return types.New(types.ErrInvalidConfig, "bloom.create", fmt.Errorf("bloom filter with name '%s' already exists", name))
+	}
+	
 	expectedElements, exists := parameters["expected"]
 	if !exists || expectedElements <= 0 {
 		return types.New(types.ErrInvalidConfig, "bloom.create", nil)
