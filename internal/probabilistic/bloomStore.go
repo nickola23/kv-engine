@@ -10,7 +10,7 @@ type BloomStore struct {
 	filters map[string]*BloomFilter
 }
 
-// Creates an empty Bloom Store.
+// Initializes an empty Bloom Store.
 func NewBloomStore() *BloomStore {
 	return &BloomStore{
 		filters: make(map[string]*BloomFilter),
@@ -19,7 +19,7 @@ func NewBloomStore() *BloomStore {
 
 // Creates a new Bloom Filter instance with provided parameters:
 // - expected: expected number of elements
-// - false_positive_ppm: false positive probability in parts per million
+// - false_positive: false positive probability in parts per million
 func (store *BloomStore) Create(name string, parameters map[string]int) error {
 	if _, exists := store.filters[name]; exists {
 		return types.New(types.ErrInvalidConfig, "bloom.create", fmt.Errorf("bloom filter with name '%s' already exists", name))
@@ -27,12 +27,12 @@ func (store *BloomStore) Create(name string, parameters map[string]int) error {
 	
 	expectedElements, exists := parameters["expected"]
 	if !exists || expectedElements <= 0 {
-		return types.New(types.ErrInvalidConfig, "bloom.create", nil)
+		return types.New(types.ErrInvalidConfig, "bloom.create", fmt.Errorf("invalid parameter 'expected': %d", expectedElements))
 	}
 
-	falsePositivePPM, exists := parameters["false_positive_ppm"]
+	falsePositivePPM, exists := parameters["false_positive"]
 	if !exists || falsePositivePPM <= 0 {
-		return types.New(types.ErrInvalidConfig, "bloom.create", nil)
+		return types.New(types.ErrInvalidConfig, "bloom.create", fmt.Errorf("invalid parameter 'false_positive': %d", falsePositivePPM))
 	}
 
 	// Convert PPM to probability value
@@ -49,6 +49,9 @@ func (store *BloomStore) Create(name string, parameters map[string]int) error {
 
 // Deletes a Bloom Filter instance by name.
 func (store *BloomStore) Delete(name string) error {
+	if _, exists := store.filters[name]; !exists {
+		return types.New(types.ErrKeyNotFound, "bloom.delete", fmt.Errorf("bloom filter with name '%s' not found", name))
+	}
 	delete(store.filters, name)
 	return nil
 }
@@ -57,7 +60,7 @@ func (store *BloomStore) Delete(name string) error {
 func (store *BloomStore) Add(name string, data []byte) error {
 	bloomFilter, exists := store.filters[name]
 	if !exists {
-		return types.New(types.ErrKeyNotFound, "bloom.add", nil)
+		return types.New(types.ErrKeyNotFound, "bloom.add", fmt.Errorf("bloom filter with name '%s' not found", name))
 	}
 
 	bloomFilter.Add(data)
@@ -69,7 +72,7 @@ func (store *BloomStore) Add(name string, data []byte) error {
 func (store *BloomStore) Query(name string, data []byte) (uint64, error) {
 	bloomFilter, exists := store.filters[name]
 	if !exists {
-		return 0, types.New(types.ErrKeyNotFound, "bloom.query", nil)
+		return 0, types.New(types.ErrKeyNotFound, "bloom.query", fmt.Errorf("bloom filter with name '%s' not found", name))
 	}
 
 	if bloomFilter.MightContain(data) {

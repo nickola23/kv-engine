@@ -1,6 +1,7 @@
 package probabilistic
 
 import (
+	"fmt"
 	"math"
 	"encoding/binary"
 	"KVengine-NASP/pkg/types"
@@ -17,7 +18,7 @@ type CountMinSketch struct {
 // Creates Count-Min Sketch using error bounds epsilon and delta.
 func NewCountMinSketch(epsilon float64, delta float64) (*CountMinSketch, error) {
 	if epsilon <= 0 || delta <= 0 || delta >= 1 {
-		return nil, types.New(types.ErrInvalidConfig, "cms.new", nil)
+		return nil, types.New(types.ErrInvalidConfig, "cms.new", fmt.Errorf("invalid parameters epsilon: %f, delta: %f", epsilon, delta))
 	}
 
 	bucketsPerRow := uint64(math.Ceil(math.E / epsilon))
@@ -71,7 +72,7 @@ func (countMinSketch *CountMinSketch) Estimate(key []byte) uint64 {
 func (countMinSketch *CountMinSketch) Merge(other *CountMinSketch) error {
 	if countMinSketch.hashFunctionsCount != other.hashFunctionsCount ||
 		countMinSketch.bucketsPerRow != other.bucketsPerRow {
-		return types.New(types.ErrInvalidConfig, "cms.merge", nil)
+		return types.New(types.ErrInvalidConfig, "cms.merge", fmt.Errorf("cannot merge cms with different dimensions"))
 	}
 
 	for rowIndex := uint64(0); rowIndex < countMinSketch.hashFunctionsCount; rowIndex++ {
@@ -110,7 +111,7 @@ func (cms *CountMinSketch) Serialize() []byte {
 // Reconstructs a Count-min Sketch from its binary form.
 func DeserializeCMS(data []byte) (*CountMinSketch, error) {
 	if len(data) < 16 {
-		return nil, types.New(types.ErrCorruptedData, "cms.deserialize", nil)
+		return nil, types.New(types.ErrCorruptedData, "cms.deserialize", fmt.Errorf("data too short for deserialization"))
 	}
 
 	hashFunctionsCount := binary.LittleEndian.Uint64(data[0:8])
@@ -118,7 +119,7 @@ func DeserializeCMS(data []byte) (*CountMinSketch, error) {
 
 	expectedSize := 16 + hashFunctionsCount*bucketsPerRow*8
 	if uint64(len(data)) != expectedSize {
-		return nil, types.New(types.ErrCorruptedData, "cms.deserialize", nil)
+		return nil, types.New(types.ErrCorruptedData, "cms.deserialize", fmt.Errorf("data size does not match expected size"))
 	}
 
 	countTable := make([][]uint64, hashFunctionsCount)

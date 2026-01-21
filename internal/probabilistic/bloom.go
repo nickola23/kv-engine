@@ -1,6 +1,7 @@
 package probabilistic
 
 import (
+	"fmt"
 	"encoding/binary"
 	"KVengine-NASP/pkg/types"
 )
@@ -16,7 +17,7 @@ type BloomFilter struct {
 // Creates a new Bloom Filter using expected number of elements and false positive probability.
 func NewBloomFilter(expectedElements uint64, falsePositiveRate float64) (*BloomFilter, error) {
 	if expectedElements == 0 || falsePositiveRate <= 0 || falsePositiveRate >= 1 {
-		return nil, types.New(types.ErrInvalidConfig, "bloom.new", nil)
+		return nil, types.New(types.ErrInvalidConfig, "bloom.new", fmt.Errorf("invalid parameters expectedElements: %d, falsePositiveRate: %f", expectedElements, falsePositiveRate))
 	}
 
 	bitCount := bloomM(expectedElements, falsePositiveRate)
@@ -87,7 +88,7 @@ func (bloomFilter *BloomFilter) Serialize() []byte {
 // Reconstructs a Bloom Filter from its binary form.
 func DeserializeBloom(data []byte) (*BloomFilter, error) {
 	if len(data) < 16 {
-		return nil, types.New(types.ErrCorruptedData, "bloom.deserialize", nil)
+		return nil, types.New(types.ErrCorruptedData, "bloom.deserialize", fmt.Errorf("data too short for deserialization"))
 	}
 
 	bitCount := binary.LittleEndian.Uint64(data[0:8])

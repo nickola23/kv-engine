@@ -10,7 +10,7 @@ type CMSStore struct {
 	filters map[string]*CountMinSketch
 }
 
-// Creates an empty Count-Min Sketch store.
+// Initializes an empty Count-Min Sketch store.
 func NewCMSStore() *CMSStore {
 	return &CMSStore{
 		filters: make(map[string]*CountMinSketch),
@@ -27,7 +27,7 @@ func (store *CMSStore) Create(name string, parameters map[string]int) error {
 
 	epsilonParam, exists := parameters["epsilon"]
 	if !exists || epsilonParam <= 0 {
-		return types.New(types.ErrInvalidConfig, "cms.create", nil)
+		return types.New(types.ErrInvalidConfig, "cms.create", fmt.Errorf("invalid parameter 'epsilon': %d", epsilonParam))
 	}
 
 	deltaParam, exists := parameters["delta"]
@@ -49,6 +49,9 @@ func (store *CMSStore) Create(name string, parameters map[string]int) error {
 
 // Deletes a Count-Min Sketch instance by name.
 func (store *CMSStore) Delete(name string) error {
+	if _, exists := store.filters[name]; !exists {
+		return types.New(types.ErrKeyNotFound, "cms.delete", fmt.Errorf("cms filter with name '%s' not found", name))
+	}
 	delete(store.filters, name)
 	return nil
 }
@@ -57,7 +60,7 @@ func (store *CMSStore) Delete(name string) error {
 func (store *CMSStore) Add(name string, data []byte) error {
 	cms, exists := store.filters[name]
 	if !exists {
-		return types.New(types.ErrKeyNotFound, "cms.add", nil)
+		return types.New(types.ErrKeyNotFound, "cms.add", fmt.Errorf("cms filter with name '%s' not found", name))
 	}
 
 	cms.Add(data)
@@ -68,7 +71,7 @@ func (store *CMSStore) Add(name string, data []byte) error {
 func (store *CMSStore) Query(name string, data []byte) (uint64, error) {
 	cms, exists := store.filters[name]
 	if !exists {
-		return 0, types.New(types.ErrKeyNotFound, "cms.query", nil)
+		return 0, types.New(types.ErrKeyNotFound, "cms.query", fmt.Errorf("cms filter with name '%s' not found", name))
 	}
 
 	return cms.Estimate(data), nil
