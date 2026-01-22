@@ -90,3 +90,9 @@ func (store *CMSStore) Query(name string, data []byte) (uint64, error) {
 
 	return cms.Estimate(data), nil
 }
+
+// Checks if a Count-Min Sketch with the given name exists.
+func (store *CMSStore) Exists(name string) bool {
+	_, ok := store.filters[name]
+	return ok
+}

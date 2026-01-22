@@ -58,7 +58,7 @@ func (store *HLLStore) Delete(name string) error {
 }
 
 // Inserts data into specified HyperLogLog instance.
-func (store *HLLStore) Add(name string, element []byte) error {
+func (store *HLLStore) Add(name string, data []byte) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 
@@ -66,12 +66,12 @@ func (store *HLLStore) Add(name string, element []byte) error {
 	if !exists {
 		return types.New(types.ErrKeyNotFound, "hll.add", fmt.Errorf("hll with name '%s' not found", name))
 	}
-	hll.Add(element)
+	hll.Add(data)
 	return nil
 }
 
 // Returns estimated cardinality of the HyperLogLog.
-func (store *HLLStore) Query(name string, element []byte) (uint64, error) {
+func (store *HLLStore) Query(name string, data []byte) (uint64, error) {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	
@@ -80,4 +80,10 @@ func (store *HLLStore) Query(name string, element []byte) (uint64, error) {
 		return 0, types.New(types.ErrKeyNotFound, "hll.query", fmt.Errorf("hll with name '%s' not found", name))
 	}
 	return hll.Cardinality(), nil
+}
+
+// Checks if a HyperLogLog with the given name exists.
+func (store *HLLStore) Exists(name string) bool {
+	_, ok := store.filters[name]
+	return ok
 }

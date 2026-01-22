@@ -95,3 +95,9 @@ func (store *BloomStore) Query(name string, data []byte) (uint64, error) {
 
 	return 0, nil
 }
+
+// Checks if a Bloom Filter with the given name exists.
+func (store *BloomStore) Exists(name string) bool {
+	_, ok := store.filters[name]
+	return ok
+}

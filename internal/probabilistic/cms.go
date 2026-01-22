@@ -9,10 +9,10 @@ import (
 
 // Probabilistic structure for approximate frequency counting.
 type CountMinSketch struct {
-	hashFunctionsCount uint64
-	bucketsPerRow      uint64
-	countTable         [][]uint64
-	hashSeeds          []uint64
+	hashCount     uint64
+	bucketsPerRow uint64
+	countTable    [][]uint64
+	hashSeeds     []uint64
 }
 
 // Creates Count-Min Sketch using error bounds epsilon and delta.
@@ -22,43 +22,43 @@ func NewCountMinSketch(epsilon float64, delta float64) (*CountMinSketch, error) 
 	}
 
 	bucketsPerRow := uint64(math.Ceil(math.E / epsilon))
-	hashFunctionsCount := uint64(math.Ceil(math.Log(1 / delta)))
+	hashCount := uint64(math.Ceil(math.Log(1 / delta)))
 
-	countTable := make([][]uint64, hashFunctionsCount)
-	for rowIndex := uint64(0); rowIndex < hashFunctionsCount; rowIndex++ {
+	countTable := make([][]uint64, hashCount)
+	for rowIndex := uint64(0); rowIndex < hashCount; rowIndex++ {
 		countTable[rowIndex] = make([]uint64, bucketsPerRow)
 	}
 
-	hashSeeds := make([]uint64, hashFunctionsCount)
-	for seedIndex := uint64(0); seedIndex < hashFunctionsCount; seedIndex++ {
+	hashSeeds := make([]uint64, hashCount)
+	for seedIndex := uint64(0); seedIndex < hashCount; seedIndex++ {
 		hashSeeds[seedIndex] = uint64(seedIndex + 1)
 	}
 
 	return &CountMinSketch{
-		hashFunctionsCount: hashFunctionsCount,
-		bucketsPerRow:      bucketsPerRow,
-		countTable:         countTable,
-		hashSeeds:          hashSeeds,
+		hashCount:     hashCount,
+		bucketsPerRow: bucketsPerRow,
+		countTable:    countTable,
+		hashSeeds:     hashSeeds,
 	}, nil
 }
 
 // Increments the count for the given key.
-func (countMinSketch *CountMinSketch) Add(key []byte) {
-	for rowIndex := uint64(0); rowIndex < countMinSketch.hashFunctionsCount; rowIndex++ {
-		hashValue := hash64(key, countMinSketch.hashSeeds[rowIndex])
-		bucketIndex := hashValue % countMinSketch.bucketsPerRow
-		countMinSketch.countTable[rowIndex][bucketIndex]++
+func (cms *CountMinSketch) Add(key []byte) {
+	for rowIndex := uint64(0); rowIndex < cms.hashCount; rowIndex++ {
+		hashValue := hash64(key, cms.hashSeeds[rowIndex])
+		bucketIndex := hashValue % cms.bucketsPerRow
+		cms.countTable[rowIndex][bucketIndex]++
 	}
 }
 
 // Returns the minimum estimated frequency for the given key.
-func (countMinSketch *CountMinSketch) Estimate(key []byte) uint64 {
+func (cms *CountMinSketch) Estimate(key []byte) uint64 {
 	var minimum uint64
 
-	for rowIndex := uint64(0); rowIndex < countMinSketch.hashFunctionsCount; rowIndex++ {
-		hashValue := hash64(key, countMinSketch.hashSeeds[rowIndex])
-		bucketIndex := hashValue % countMinSketch.bucketsPerRow
-		currentValue := countMinSketch.countTable[rowIndex][bucketIndex]
+	for rowIndex := uint64(0); rowIndex < cms.hashCount; rowIndex++ {
+		hashValue := hash64(key, cms.hashSeeds[rowIndex])
+		bucketIndex := hashValue % cms.bucketsPerRow
+		currentValue := cms.countTable[rowIndex][bucketIndex]
 
 		if rowIndex == 0 || currentValue < minimum {
 			minimum = currentValue
@@ -69,33 +69,32 @@ func (countMinSketch *CountMinSketch) Estimate(key []byte) uint64 {
 }
 
 // Combines another Count-Min Sketch into this one if dimensions match.
-func (countMinSketch *CountMinSketch) Merge(other *CountMinSketch) error {
-	if countMinSketch.hashFunctionsCount != other.hashFunctionsCount ||
-		countMinSketch.bucketsPerRow != other.bucketsPerRow {
+func (cms *CountMinSketch) Merge(other *CountMinSketch) error {
+	if cms.hashCount != other.hashCount ||
+		cms.bucketsPerRow != other.bucketsPerRow {
 		return types.New(types.ErrInvalidConfig, "cms.merge", fmt.Errorf("cannot merge cms with different dimensions"))
 	}
 
-	for rowIndex := uint64(0); rowIndex < countMinSketch.hashFunctionsCount; rowIndex++ {
-		for bucketIndex := uint64(0); bucketIndex < countMinSketch.bucketsPerRow; bucketIndex++ {
-			countMinSketch.countTable[rowIndex][bucketIndex] += other.countTable[rowIndex][bucketIndex]
+	for rowIndex := uint64(0); rowIndex < cms.hashCount; rowIndex++ {
+		for bucketIndex := uint64(0); bucketIndex < cms.bucketsPerRow; bucketIndex++ {
+			cms.countTable[rowIndex][bucketIndex] += other.countTable[rowIndex][bucketIndex]
 		}
 	}
 
 	return nil
 }
 
-
 // Converts the Count-Min Sketch into a binary representation.
-// Layout: [8 bytes hashFunctionsCount][8 bytes bucketsPerRow][table...]
+// Layout: [8 bytes hashCount][8 bytes bucketsPerRow][table...]
 func (cms *CountMinSketch) Serialize() []byte {
-	totalCells := cms.hashFunctionsCount * cms.bucketsPerRow
+	totalCells := cms.hashCount * cms.bucketsPerRow
 	buffer := make([]byte, 16+totalCells*8)
 
-	binary.LittleEndian.PutUint64(buffer[0:8], cms.hashFunctionsCount)
+	binary.LittleEndian.PutUint64(buffer[0:8], cms.hashCount)
 	binary.LittleEndian.PutUint64(buffer[8:16], cms.bucketsPerRow)
 
 	offset := 16
-	for rowIndex := uint64(0); rowIndex < cms.hashFunctionsCount; rowIndex++ {
+	for rowIndex := uint64(0); rowIndex < cms.hashCount; rowIndex++ {
 		for columnIndex := uint64(0); columnIndex < cms.bucketsPerRow; columnIndex++ {
 			binary.LittleEndian.PutUint64(
 				buffer[offset:offset+8],
@@ -114,18 +113,18 @@ func DeserializeCMS(data []byte) (*CountMinSketch, error) {
 		return nil, types.New(types.ErrCorruptedData, "cms.deserialize", fmt.Errorf("data too short for deserialization"))
 	}
 
-	hashFunctionsCount := binary.LittleEndian.Uint64(data[0:8])
+	hashCount := binary.LittleEndian.Uint64(data[0:8])
 	bucketsPerRow := binary.LittleEndian.Uint64(data[8:16])
 
-	expectedSize := 16 + hashFunctionsCount*bucketsPerRow*8
+	expectedSize := 16 + hashCount*bucketsPerRow*8
 	if uint64(len(data)) != expectedSize {
 		return nil, types.New(types.ErrCorruptedData, "cms.deserialize", fmt.Errorf("data size does not match expected size"))
 	}
 
-	countTable := make([][]uint64, hashFunctionsCount)
+	countTable := make([][]uint64, hashCount)
 	offset := 16
 
-	for rowIndex := uint64(0); rowIndex < hashFunctionsCount; rowIndex++ {
+	for rowIndex := uint64(0); rowIndex < hashCount; rowIndex++ {
 		countTable[rowIndex] = make([]uint64, bucketsPerRow)
 		for columnIndex := uint64(0); columnIndex < bucketsPerRow; columnIndex++ {
 			countTable[rowIndex][columnIndex] =
@@ -134,15 +133,15 @@ func DeserializeCMS(data []byte) (*CountMinSketch, error) {
 		}
 	}
 
-	hashSeeds := make([]uint64, hashFunctionsCount)
-	for index := uint64(0); index < hashFunctionsCount; index++ {
+	hashSeeds := make([]uint64, hashCount)
+	for index := uint64(0); index < hashCount; index++ {
 		hashSeeds[index] = index + 1
 	}
 
 	return &CountMinSketch{
-		hashFunctionsCount: hashFunctionsCount,
-		bucketsPerRow:      bucketsPerRow,
-		countTable:         countTable,
-		hashSeeds:          hashSeeds,
+		hashCount:     hashCount,
+		bucketsPerRow: bucketsPerRow,
+		countTable:    countTable,
+		hashSeeds:     hashSeeds,
 	}, nil
 }

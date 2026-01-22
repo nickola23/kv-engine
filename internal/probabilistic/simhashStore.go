@@ -54,7 +54,7 @@ func (store *SimHashStore) Delete(name string) error {
 }
 
 // Inserts data into the specified SimHash instance.
-func (store *SimHashStore) Add(name string, inputData []byte) error {
+func (store *SimHashStore) Add(name string, data []byte) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 
@@ -63,12 +63,12 @@ func (store *SimHashStore) Add(name string, inputData []byte) error {
 		return types.New(types.ErrKeyNotFound, "simhash.add", fmt.Errorf("simhash with name '%s' not found", name))
 	}
 
-	simHash.Add(inputData, 1, store.seed)
+	simHash.Add(data, 1, store.seed)
 	return nil
 }
 
 // Returns the Hamming distance relative to the stored fingerprint.
-func (store *SimHashStore) Query(name string, inputData []byte) (uint64, error) {
+func (store *SimHashStore) Query(name string, data []byte) (uint64, error) {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 
@@ -78,7 +78,13 @@ func (store *SimHashStore) Query(name string, inputData []byte) (uint64, error) 
 	}
 
 	queryHash := NewSimHash(simHash.bits)
-	queryHash.Add(inputData, 1, store.seed)
+	queryHash.Add(data, 1, store.seed)
 
 	return HammingDistance(simHash.Fingerprint(), queryHash.Fingerprint()), nil
+}
+
+// Checks if a SimHash with the given name exists.
+func (store *SimHashStore) Exists(name string) bool {
+	_, ok := store.filters[name]
+	return ok
 }
