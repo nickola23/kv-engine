@@ -61,6 +61,20 @@ func (h *HyperLogLog) Cardinality() uint64 {
 	return uint64(estimate)
 }
 
+// Returns the correction factor constant based on number of registers.
+func (h *HyperLogLog) alpha() float64 {
+	switch h.numRegisters {
+	case 16:
+		return 0.673
+	case 32:
+		return 0.697
+	case 64:
+		return 0.709
+	default:
+		return 0.7213 / (1 + 1.079/float64(h.numRegisters))
+	}
+}
+
 // Combines another HyperLogLog into this one.
 func (h *HyperLogLog) Merge(other *HyperLogLog) error {
 	if h.precision != other.precision || h.numRegisters != other.numRegisters {
@@ -74,20 +88,6 @@ func (h *HyperLogLog) Merge(other *HyperLogLog) error {
 	}
 
 	return nil
-}
-
-// Returns the correction factor constant based on number of registers.
-func (h *HyperLogLog) alpha() float64 {
-	switch h.numRegisters {
-	case 16:
-		return 0.673
-	case 32:
-		return 0.697
-	case 64:
-		return 0.709
-	default:
-		return 0.7213 / (1 + 1.079/float64(h.numRegisters))
-	}
 }
 
 // Converts the HyperLogLog into a binary representation.

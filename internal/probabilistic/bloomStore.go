@@ -2,11 +2,13 @@ package probabilistic
 
 import (
 	"fmt"
+	"sync"
 	"KVengine-NASP/pkg/types"
 )
 
 // Manages multiple named Bloom Filter instances.
 type BloomStore struct {
+	mu      sync.RWMutex
 	filters map[string]*BloomFilter
 }
 
@@ -21,6 +23,9 @@ func NewBloomStore() *BloomStore {
 // - expected: expected number of elements
 // - false_positive: false positive probability in parts per million
 func (store *BloomStore) Create(name string, parameters map[string]int) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	
 	if _, exists := store.filters[name]; exists {
 		return types.New(types.ErrInvalidConfig, "bloom.create", fmt.Errorf("bloom filter with name '%s' already exists", name))
 	}
@@ -49,6 +54,9 @@ func (store *BloomStore) Create(name string, parameters map[string]int) error {
 
 // Deletes a Bloom Filter instance by name.
 func (store *BloomStore) Delete(name string) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	
 	if _, exists := store.filters[name]; !exists {
 		return types.New(types.ErrKeyNotFound, "bloom.delete", fmt.Errorf("bloom filter with name '%s' not found", name))
 	}
@@ -58,6 +66,9 @@ func (store *BloomStore) Delete(name string) error {
 
 // Inserts data into the specified Bloom Filter instance.
 func (store *BloomStore) Add(name string, data []byte) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
 	bloomFilter, exists := store.filters[name]
 	if !exists {
 		return types.New(types.ErrKeyNotFound, "bloom.add", fmt.Errorf("bloom filter with name '%s' not found", name))
@@ -70,6 +81,9 @@ func (store *BloomStore) Add(name string, data []byte) error {
 // Checks if data might exist in the specified Bloom Filter.
 // Returns 1 if it might exist, 0 if it definitely does not.
 func (store *BloomStore) Query(name string, data []byte) (uint64, error) {
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	
 	bloomFilter, exists := store.filters[name]
 	if !exists {
 		return 0, types.New(types.ErrKeyNotFound, "bloom.query", fmt.Errorf("bloom filter with name '%s' not found", name))

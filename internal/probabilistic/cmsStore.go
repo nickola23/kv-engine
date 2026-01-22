@@ -2,11 +2,13 @@ package probabilistic
 
 import (
 	"fmt"
+	"sync"
 	"KVengine-NASP/pkg/types"
 )
 
 // Manages multiple named Count-Min Sketch instances.
 type CMSStore struct {
+	mu      sync.RWMutex
 	filters map[string]*CountMinSketch
 }
 
@@ -21,6 +23,9 @@ func NewCMSStore() *CMSStore {
 // - epsilon: error bound in parts per million
 // - delta: probability bound in parts per million
 func (store *CMSStore) Create(name string, parameters map[string]int) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
 	if _, exists := store.filters[name]; exists {
 		return types.New(types.ErrInvalidConfig, "cms.create", fmt.Errorf("cms filter with name '%s' already exists", name))
 	}
@@ -49,6 +54,9 @@ func (store *CMSStore) Create(name string, parameters map[string]int) error {
 
 // Deletes a Count-Min Sketch instance by name.
 func (store *CMSStore) Delete(name string) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
 	if _, exists := store.filters[name]; !exists {
 		return types.New(types.ErrKeyNotFound, "cms.delete", fmt.Errorf("cms filter with name '%s' not found", name))
 	}
@@ -58,6 +66,9 @@ func (store *CMSStore) Delete(name string) error {
 
 // Inserts data into the specified Count-Min Sketch.
 func (store *CMSStore) Add(name string, data []byte) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
 	cms, exists := store.filters[name]
 	if !exists {
 		return types.New(types.ErrKeyNotFound, "cms.add", fmt.Errorf("cms filter with name '%s' not found", name))
@@ -69,6 +80,9 @@ func (store *CMSStore) Add(name string, data []byte) error {
 
 // Returns the estimated frequency of data from the specified Count-Min Sketch.
 func (store *CMSStore) Query(name string, data []byte) (uint64, error) {
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+
 	cms, exists := store.filters[name]
 	if !exists {
 		return 0, types.New(types.ErrKeyNotFound, "cms.query", fmt.Errorf("cms filter with name '%s' not found", name))

@@ -73,6 +73,28 @@ func (bloomFilter *BloomFilter) getBit(position uint64) bool {
 	return bloomFilter.bitset[byteIndex]&(1<<bitIndex) != 0
 }
 
+// Combines another BloomFilter into the current one using bitwise OR.
+func (bloomFilter *BloomFilter) Merge(otherBloomFilter *BloomFilter) error {
+	if bloomFilter.bitCount != otherBloomFilter.bitCount {
+		return types.New(types.ErrInvalidConfig, "bloom.merge", fmt.Errorf("bitCount mismatch"))
+	}
+
+	if bloomFilter.hashFunctionCount != otherBloomFilter.hashFunctionCount {
+		return types.New(types.ErrInvalidConfig, "bloom.merge", fmt.Errorf("hashFunctionCount mismatch"))
+	}
+
+	if len(bloomFilter.bitset) != len(otherBloomFilter.bitset) {
+		return types.New(types.ErrInvalidConfig, "bloom.merge", fmt.Errorf("bitset size mismatch"))
+	}
+
+	for byteIndex := 0; byteIndex < len(bloomFilter.bitset); byteIndex++ {
+		bloomFilter.bitset[byteIndex] |= otherBloomFilter.bitset[byteIndex]
+	}
+
+	return nil
+}
+
+
 // Converts the Bloom Filter into a binary representation.
 // Layout:[8 bytes bitCount][8 bytes hashFunctionCount][bitset...]
 func (bloomFilter *BloomFilter) Serialize() []byte {
