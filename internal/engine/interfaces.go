@@ -5,7 +5,9 @@
 // DO NOT DELETE INTERFACES THAT ARE ALREADY DEFINED AND USED IN THE PROJECT
 package engine
 
-import "KVengine-NASP/pkg/types"
+import (
+	"KVengine-NASP/pkg/types"
+)
 
 type Engine interface {
 	Put(key string, value []byte) error
