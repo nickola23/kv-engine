@@ -1,0 +1,69 @@
+{
+  "Paths": {
+    "DataDir": "data",
+    "WALDir": "data/wal",
+    "SSTableDir": "data/sstables",
+    "BackupDir": "data/backups",
+    "CheckpointDir": "data/checkpoints"
+  },
+  "WAL": {
+    "SegmentMaxRecords": 1024,
+    "SegmentBlockSize": 4096,
+    "EnableCRC": true
+  },
+  "Memtable": {
+    "Implementation": "hashmap",
+    "MaxEntries": 100000,
+    "MaxSizeKB": 10240,
+    "TableCount": 1
+  },
+  "SSTable": {
+    "BlockSizeKB": 4,
+    "SummaryStep": 5,
+    "SingleFile": true,
+    "CompressionEnabled": false,
+    "DeltaEncoding": true,
+    "VarintEncoding": true
+  },
+  "LSM": {
+    "MaxLevels": 5,
+    "Compaction": {
+      "Strategy": "size-tiered",
+      "SizeTiered": {
+        "MaxTablesPerLevel": 4
+      },
+      "Leveled": {
+        "LevelSizeMultiplier": 10,
+        "BaseLevelSizeMB": 10
+      }
+    }
+  },
+  "Cache": {
+    "Enabled": true,
+    "MaxEntries": 10000
+  },
+  "Block": {
+    "PageSizeKB": 4,
+    "BlockSizeKB": 4
+  },
+  "BlockCache": {
+    "MaxBlocks": 1024
+  },
+  "RateLimit": {
+    "Enabled": false,
+    "Tokens": 100,
+    "RefillIntervalMs": 1000
+  },
+  "Backup": {
+    "Enabled": false
+  },
+  "Snapshots": {
+    "Enabled": false
+  },
+  "Scan": {
+    "DefaultPageSize": 100
+  },
+  "Probabilistic": {
+    "Enabled": false
+  }
+}
