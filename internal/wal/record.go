@@ -1,116 +1,115 @@
 package wal
 
 import (
+	"bytes"
 	"encoding/binary"
 	"hash/crc32"
-	"io"
-
-	"KVengine-NASP-dev/pkg/types"
+	"time"
 )
 
-/*
-WAL Record format (on disk):
-
-| CRC (4 bytes) | Type (1 byte) | Length (4 bytes) | Data (N bytes) |
-
-Record types:
-0 = FULL
-1 = FIRST
-2 = MIDDLE
-3 = LAST
-*/
-
-const (
-	RecordFull   = 0
-	RecordFirst  = 1
-	RecordMiddle = 2
-	RecordLast   = 3
-)
-
-// Record represents a single WAL entry
+// Record represents a single entry in the WAL
 type Record struct {
-	Type byte
-	Data []byte
-	CRC  uint32
+	Key       string    // Key of the record
+	Value     []byte    // Value associated with the key
+	Timestamp time.Time // Time when the record was created
+	CRC       uint32    // CRC32 checksum of the Value for integrity check
 }
 
-// NewRecord creates a new Record and calculates its CRC
-func NewRecord(t byte, data []byte) *Record {
-	crc := crc32.ChecksumIEEE(append([]byte{t}, data...))
-
-	return &Record{
-		Type: t,
-		Data: data,
-		CRC:  crc,
+// NewRecord creates a new WAL record and computes its CRC
+func NewRecord(key string, value []byte) *Record {
+	rec := &Record{
+		Key:       key,
+		Value:     value,
+		Timestamp: time.Now(), // capture current time
 	}
+	rec.CRC = crc32.ChecksumIEEE(value) // calculate CRC32 checksum
+	return rec
 }
 
-// Write serializes the record and writes it to the given io.Writer
-func (r *Record) Write(w io.Writer) error {
-	// Write CRC
-	if err := binary.Write(w, binary.LittleEndian, r.CRC); err != nil {
-		return types.New(types.ErrIO, "wal.record.write_crc", err)
+// Encode serializes the Record into a byte slice for writing into a segment
+func (r *Record) Encode() ([]byte, error) {
+	buf := new(bytes.Buffer)
+
+	// --- Encode Key ---
+	keyLen := uint64(len(r.Key)) // write key length as uint64
+	if err := binary.Write(buf, binary.LittleEndian, keyLen); err != nil {
+		return nil, err
+	}
+	buf.Write([]byte(r.Key)) // write key bytes
+
+	// --- Encode Timestamp ---
+	ts := r.Timestamp.UnixNano() // store timestamp as int64 in nanoseconds
+	if err := binary.Write(buf, binary.LittleEndian, ts); err != nil {
+		return nil, err
 	}
 
-	// Write record type
-	if err := binary.Write(w, binary.LittleEndian, r.Type); err != nil {
-		return types.New(types.ErrIO, "wal.record.write_type", err)
+	// --- Encode Value ---
+	valLen := uint64(len(r.Value)) // write value length
+	if err := binary.Write(buf, binary.LittleEndian, valLen); err != nil {
+		return nil, err
+	}
+	buf.Write(r.Value) // write value bytes
+
+	// --- Encode CRC ---
+	if err := binary.Write(buf, binary.LittleEndian, r.CRC); err != nil {
+		return nil, err
 	}
 
-	// Write data length
-	length := uint32(len(r.Data))
-	if err := binary.Write(w, binary.LittleEndian, length); err != nil {
-		return types.New(types.ErrIO, "wal.record.write_length", err)
-	}
-
-	// Write actual data
-	if _, err := w.Write(r.Data); err != nil {
-		return types.New(types.ErrIO, "wal.record.write_data", err)
-	}
-
-	return nil
+	return buf.Bytes(), nil
 }
 
-// ReadRecord reads a record from the given io.Reader and validates it
-func ReadRecord(r io.Reader) (*Record, error) {
-	var crc uint32
-	var t byte
-	var length uint32
+// Decode reconstructs a Record from a byte slice
+func Decode(data []byte) (*Record, error) {
+	buf := bytes.NewReader(data)
+	rec := &Record{}
 
-	// Read CRC
-	if err := binary.Read(r, binary.LittleEndian, &crc); err != nil {
-		return nil, types.New(types.ErrIO, "wal.record.read_crc", err)
+	// --- Decode Key ---
+	var keyLen uint64
+	if err := binary.Read(buf, binary.LittleEndian, &keyLen); err != nil {
+		return nil, err
+	}
+	keyBytes := make([]byte, keyLen)
+	if _, err := buf.Read(keyBytes); err != nil {
+		return nil, err
+	}
+	rec.Key = string(keyBytes)
+
+	// --- Decode Timestamp ---
+	var ts int64
+	if err := binary.Read(buf, binary.LittleEndian, &ts); err != nil {
+		return nil, err
+	}
+	rec.Timestamp = time.Unix(0, ts)
+
+	// --- Decode Value ---
+	var valLen uint64
+	if err := binary.Read(buf, binary.LittleEndian, &valLen); err != nil {
+		return nil, err
+	}
+	valBytes := make([]byte, valLen)
+	if _, err := buf.Read(valBytes); err != nil {
+		return nil, err
+	}
+	rec.Value = valBytes
+
+	// --- Decode CRC ---
+	if err := binary.Read(buf, binary.LittleEndian, &rec.CRC); err != nil {
+		return nil, err
 	}
 
-	// Read record type
-	if err := binary.Read(r, binary.LittleEndian, &t); err != nil {
-		return nil, types.New(types.ErrIO, "wal.record.read_type", err)
+	// --- Check CRC ---
+	if crc32.ChecksumIEEE(rec.Value) != rec.CRC {
+		return nil, errCRC // return error if CRC does not match
 	}
 
-	// Read data length
-	if err := binary.Read(r, binary.LittleEndian, &length); err != nil {
-		return nil, types.New(types.ErrIO, "wal.record.read_length", err)
-	}
-
-	// Read data
-	data := make([]byte, length)
-	if _, err := io.ReadFull(r, data); err != nil {
-		return nil, types.New(types.ErrIO, "wal.record.read_data", err)
-	}
-
-	// Validate CRC
-	calculated := crc32.ChecksumIEEE(append([]byte{t}, data...))
-	if calculated != crc {
-		return nil, types.New(
-			types.ErrCorruptedData,
-			"wal.record.crc_mismatch",
-			nil,
-		)
-	}
-
-	return &Record{
-		Type: t,
-		Data: data,
-		CRC:  crc,
-	}, nil
+	return rec, nil
 }
+
+// errCRC is returned when CRC check fails
+var errCRC = &CRCError{}
+
+// CRCError represents a CRC mismatch error
+type CRCError struct{}
+
+// Error implements the error interface
+func (e *CRCError) Error() string { return "crc mismatch" }

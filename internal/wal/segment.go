@@ -3,89 +3,110 @@ package wal
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
-	"KVengine-NASP-dev/pkg/types"
+	"KVengine-NASP/pkg/types"
 )
 
-// Segment represents a single WAL segment file on disk.
-// A segment has a fixed size defined by blockSize * maxBlocks.
+// Segment represents a single WAL segment
 type Segment struct {
-	id            int
-	file          *os.File
-	blockSize     int
-	maxBlocks     int
-	currentOffset int
+	ID        int      // Segment ID (unique identifier)
+	File      *os.File // Open file handle for this segment
+	Path      string   // Path to the segment file
+	BlockSize int      // Size of each block in bytes
+	MaxBlocks int      // Maximum number of blocks this segment can hold
+	CurBlocks int      // Current number of written blocks
+	MaxLSN    uint64   // Largest LSN (Log Sequence Number) in this segment
+	Persisted bool     // Flag indicating whether segment has been persisted to disk
 }
 
-// OpenSegment opens (or creates) a WAL segment file and initializes its state.
-func OpenSegment(dir string, id int, blockSize int, maxBlocks int) (*Segment, error) {
-	// Construct segment file path, e.g. segment-000001.wal
-	path := fmt.Sprintf("%s/segment-%06d.wal", dir, id)
+// NewSegment creates a new WAL segment file on disk
+func NewSegment(dir string, id, blockSize, maxBlocks int) (*Segment, error) {
+	// Construct file path, e.g., "wal_dir/segment_1.log"
+	path := filepath.Join(dir, fmt.Sprintf("segment_%d.log", id))
 
-	// Open file in append mode (create if it doesn't exist)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0644)
+	// Open or create the segment file with read/write permissions
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
-		return nil, types.New(types.ErrIO, "wal.segment.open_file", err)
+		return nil, types.New(types.ErrWAL, "NewSegment", err)
 	}
 
-	// Get current file size to determine the write offset
-	info, err := f.Stat()
-	if err != nil {
-		return nil, types.New(types.ErrIO, "wal.segment.stat", err)
-	}
-
+	// Return a new Segment instance
 	return &Segment{
-		id:            id,
-		file:          f,
-		blockSize:     blockSize,
-		maxBlocks:     maxBlocks,
-		currentOffset: int(info.Size()),
+		ID:        id,
+		File:      file,
+		Path:      path,
+		BlockSize: blockSize,
+		MaxBlocks: maxBlocks,
+		CurBlocks: 0,
+		MaxLSN:    0,
 	}, nil
 }
 
-// Remaining returns the number of bytes still available in this segment.
-func (s *Segment) Remaining() int {
-	return s.blockSize*s.maxBlocks - s.currentOffset
-}
-
-// Write appends data to the segment file and updates the offset.
-func (s *Segment) Write(data []byte) error {
-	n, err := s.file.Write(data)
+// WriteRecord encodes a Record and writes it to the segment
+// Supports block-level fragmentation internally
+func (s *Segment) WriteRecord(rec *Record) error {
+	// Encode the record into bytes
+	data, err := rec.Encode()
 	if err != nil {
-		return types.New(types.ErrIO, "wal.segment.write", err)
+		return types.New(types.ErrWAL, "WriteRecord.Encode", err)
 	}
 
-	s.currentOffset += n
+	// Write the raw byte slice to the segment
+	return s.WriteRaw(data)
+}
+
+// WriteRaw writes a byte slice to the segment, one block at a time
+func (s *Segment) WriteRaw(data []byte) error {
+	// Check if the segment is full
+	if s.CurBlocks >= s.MaxBlocks {
+		return types.New(types.ErrWAL, "WriteRaw", fmt.Errorf("segment %d full", s.ID))
+	}
+
+	// Create a buffer of fixed block size and copy data into it (padding the rest)
+	buf := make([]byte, s.BlockSize)
+	copy(buf, data) // the rest of the block is zero-padded
+
+	// Write the buffer to the file
+	n, err := s.File.Write(buf)
+	if err != nil {
+		return types.New(types.ErrWAL, "WriteRaw.Write", err)
+	}
+	if n != len(buf) {
+		return types.New(types.ErrWAL, "WriteRaw.Write", fmt.Errorf("partial write"))
+	}
+
+	// Update segment metadata
+	s.CurBlocks++ // increment current blocks count
+	s.MaxLSN++    // increment LSN for this segment
 	return nil
 }
 
-// PadBlock fills the rest of the current block with zero bytes.
-func (s *Segment) PadBlock() error {
-	remaining := s.blockSize - (s.currentOffset % s.blockSize)
+// ReadRaw reads a single block from the segment at a given offset
+func (s *Segment) ReadRaw(offset int64) ([]byte, error) {
+	buf := make([]byte, s.BlockSize)
 
-	// If already aligned to block boundary, do nothing
-	if remaining == s.blockSize {
-		return nil
+	// Read a block from the file at the specified offset
+	n, err := s.File.ReadAt(buf, offset)
+	if err != nil || n == 0 {
+		return nil, types.New(types.ErrWAL, "ReadRaw.ReadAt", err)
 	}
 
-	padding := make([]byte, remaining)
-	if _, err := s.file.Write(padding); err != nil {
-		return types.New(types.ErrIO, "wal.segment.pad_block", err)
-	}
-
-	s.currentOffset += remaining
-	return nil
+	return buf, nil
 }
 
-// IsFull checks whether the segment has reached its maximum size.
-func (s *Segment) IsFull() bool {
-	return s.currentOffset >= s.blockSize*s.maxBlocks
-}
-
-// Close closes the underlying segment file.
+// Close closes the segment file
 func (s *Segment) Close() error {
-	if err := s.file.Close(); err != nil {
-		return types.New(types.ErrIO, "wal.segment.close", err)
+	if err := s.File.Close(); err != nil {
+		return types.New(types.ErrWAL, "Close", err)
+	}
+	return nil
+}
+
+// Sync forces the OS to flush the segment file to disk
+func (s *Segment) Sync() error {
+	if err := s.File.Sync(); err != nil {
+		return types.New(types.ErrWAL, "Sync", err)
 	}
 	return nil
 }
