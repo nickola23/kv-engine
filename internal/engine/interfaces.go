@@ -77,8 +77,8 @@ type Cache interface {
 }
 
 type BlockManager interface {
-	ReadBlock(path string, blockIndex uint64) ([]byte, error)
-	WriteBlock(path string, blockIndex uint64, data []byte) error
+	ReadBlock(path string, block uint64) ([]byte, error)
+	WriteBlock(path string, block uint64, data []byte) error
 }
 
 type RateLimiter interface {
