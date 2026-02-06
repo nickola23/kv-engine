@@ -17,7 +17,7 @@ func merkleHash(data []byte) []byte {
 	return sum[:]
 }
 
-func BulidMerkleFromData(path string) (*MerkleTree, error) {
+func BuildMerkleFromData(path string) (*MerkleTree, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err

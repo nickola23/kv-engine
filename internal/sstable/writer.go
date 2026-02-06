@@ -76,7 +76,7 @@ func Flush(records []types.Record, cfg config.Config) error {
 	defer summaryWriter.Close()
 
 	// Bloom
-	//bloom := NewBloomFilter(len(records))
+	bloom := NewBloomFilter(len(records)*10, 7)
 
 	// Write records
 	for _, rec := range records {
@@ -93,19 +93,18 @@ func Flush(records []types.Record, cfg config.Config) error {
 			return err
 		}
 
-		//bloom.Add(rec.Key)
+		bloom.Add(rec.Key)
 	}
 
-	/* Merkle
+	// Merkle
 	merkle, err := BuildMerkleFromData(cfg.Paths.SSTableDir + "/data")
 	if err != nil {
 		return err
 	}
 	if err := merkle.WriteTo(cfg.Paths.SSTableDir + "/data.merkle"); err != nil {
 		return err
-	}*/
+	}
 
 	// Bloom persist
-	//return bloom.WriteTo(cfg.Paths.SSTableDir + "/filter")
-	return nil
+	return bloom.WriteToFile(cfg.Paths.SSTableDir + "/filter")
 }
