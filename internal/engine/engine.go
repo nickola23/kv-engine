@@ -3,9 +3,8 @@ package engine
 import (
 	"KVengine-NASP/internal/config"
 	"KVengine-NASP/internal/memtable"
+	"KVengine-NASP/internal/scan"
 	"KVengine-NASP/pkg/types"
-	"sort"
-	"strings"
 )
 
 type KVEngine struct {
@@ -37,11 +36,13 @@ func (e *KVEngine) Delete(key string) error {
 }
 
 func (e *KVEngine) PrefixIterate(prefix string) (Iterator, error) {
-	return nil, types.New(types.ErrKeyNotFound, "prefix scan not implemented", nil)
+	records := scan.Prefix(e.memtable.All(), prefix)
+	return scan.NewSliceIterator(records), nil
 }
 
 func (e *KVEngine) RangeIterate(min string, max string) (Iterator, error) {
-	return nil, types.New(types.ErrKeyNotFound, "prefix scan not implemented", nil)
+	records := scan.Range(e.memtable.All(), min, max)
+	return scan.NewSliceIterator(records), nil
 }
 
 func (e *KVEngine) BatchWrite(entries []types.Record) error {
@@ -56,63 +57,17 @@ func New(cfg config.Config) Engine {
 }
 
 func (e *KVEngine) PrefixScan(prefix string, pageNumber int, pageSize int) ([]types.Record, error) {
-	if pageNumber < 1 || pageSize <= 0 {
-		return []types.Record{}, nil
-	}
+	records := e.memtable.All()
+	filtered := scan.Prefix(records, prefix)
 
-	var results []types.Record
-
-	for _, rec := range e.memtable.All() {
-		if strings.HasPrefix(rec.Key, prefix) {
-			results = append(results, rec)
-		}
-	}
-
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Key < results[j].Key
-	})
-
-	start := (pageNumber - 1) * pageSize
-	if start >= len(results) {
-		return []types.Record{}, nil
-	}
-
-	end := start + pageSize
-	if end > len(results) {
-		end = len(results)
-	}
-
-	return results[start:end], nil
+	return paginate(filtered, pageNumber, pageSize), nil
 }
 
 func (e *KVEngine) RangeScan(min string, max string, pageNumber int, pageSize int) ([]types.Record, error) {
-	if pageNumber < 1 || pageSize <= 0 {
-		return []types.Record{}, nil
-	}
+	records := e.memtable.All()
+	filtered := scan.Range(records, min, max)
 
-	var results []types.Record
-
-	for _, rec := range e.memtable.All() {
-		if rec.Key >= min && rec.Key <= max {
-			results = append(results, rec)
-		}
-	}
-
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Key < results[j].Key
-	})
-
-	start := (pageNumber - 1) * pageSize
-	if start >= len(results) {
-		return []types.Record{}, nil
-	}
-
-	end := start + pageSize
-	if end > len(results) {
-		end = len(results)
-	}
-
-	return results[start:end], nil
+	return paginate(filtered, pageNumber, pageSize), nil
 }
 
 func (e *KVEngine) DeleteRange(min string, max string) error {
@@ -124,4 +79,16 @@ func (e *KVEngine) DeleteRange(min string, max string) error {
 		}
 	}
 	return nil
+}
+
+func paginate(records []types.Record, pageNumber int, pageSize int) []types.Record {
+	start := pageNumber * pageSize
+	if start >= len(records) {
+		return []types.Record{}
+	}
+	end := start + pageSize
+	if end > len(records) {
+		end = len(records)
+	}
+	return records[start:end]
 }
