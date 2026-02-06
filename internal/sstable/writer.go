@@ -1,6 +1,7 @@
 package sstable
 
 import (
+	"KVengine-NASP/internal/config"
 	"KVengine-NASP/pkg/types"
 	"encoding/binary"
 	"os"
@@ -50,4 +51,61 @@ func writeBytes(f *os.File, b []byte) error {
 
 func (w *Writer) Close() error {
 	return w.file.Close()
+}
+
+func Flush(records []types.Record, cfg config.Config) error {
+	// Data
+	dataWriter, err := NewDataWriter(cfg.Paths.SSTableDir+"/data", cfg.SSTable.BlockSizeKB)
+	if err != nil {
+		return err
+	}
+	defer dataWriter.Close()
+
+	// Index
+	indexWriter, err := NewIndexWriter(cfg.Paths.SSTableDir + "/index")
+	if err != nil {
+		return err
+	}
+	defer indexWriter.Close()
+
+	// Summary
+	summaryWriter, err := NewSummaryWriter(cfg.Paths.SSTableDir+"/summary", cfg.SSTable.SummaryStep)
+	if err != nil {
+		return err
+	}
+	defer summaryWriter.Close()
+
+	// Bloom
+	//bloom := NewBloomFilter(len(records))
+
+	// Write records
+	for _, rec := range records {
+		offset, err := dataWriter.Write(rec)
+		if err != nil {
+			return err
+		}
+
+		if err := indexWriter.Write(rec.Key, offset); err != nil {
+			return err
+		}
+
+		if err := summaryWriter.MaybeWrite(rec.Key, offset); err != nil {
+			return err
+		}
+
+		//bloom.Add(rec.Key)
+	}
+
+	/* Merkle
+	merkle, err := BuildMerkleFromData(cfg.Paths.SSTableDir + "/data")
+	if err != nil {
+		return err
+	}
+	if err := merkle.WriteTo(cfg.Paths.SSTableDir + "/data.merkle"); err != nil {
+		return err
+	}*/
+
+	// Bloom persist
+	//return bloom.WriteTo(cfg.Paths.SSTableDir + "/filter")
+	return nil
 }

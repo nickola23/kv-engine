@@ -4,7 +4,6 @@ import (
 	"KVengine-NASP/internal/config"
 	"KVengine-NASP/internal/memtable"
 	"KVengine-NASP/internal/scan"
-	"KVengine-NASP/internal/sstable"
 	"KVengine-NASP/pkg/types"
 )
 
@@ -92,35 +91,4 @@ func paginate(records []types.Record, pageNumber int, pageSize int) []types.Reco
 		end = len(records)
 	}
 	return records[start:end]
-}
-
-func (e *KVEngine) Flush() error {
-	records := e.memtable.All()
-	if len(records) == 0 {
-		return nil
-	}
-
-	dataWriter, err := sstable.NewWriter("data/sstable-1.data")
-	if err != nil {
-		return err
-	}
-	defer dataWriter.Close()
-
-	indexWriter, err := sstable.NewIndexWriter("data/sstable-1.index")
-	if err != nil {
-		return err
-	}
-	defer indexWriter.Close()
-
-	for _, rec := range records {
-		offset, err := dataWriter.Write(rec)
-		if err != nil {
-			return err
-		}
-		if err := indexWriter.Write(rec.Key, offset); err != nil {
-			return err
-		}
-	}
-
-	return nil
 }
