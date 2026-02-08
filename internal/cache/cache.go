@@ -2,15 +2,20 @@ package cache
 
 import (
 	"KVengine-NASP/internal/engine"
+	"sync"
 )
 
 type lruCache struct {
 	maxEntries int
 	lru        *lruList
 	entries    map[string]*lruEntry
+	mu         sync.Mutex
 }
 
 func NewLRUCache(maxEntries int) engine.Cache {
+	if maxEntries <= 0 {
+		maxEntries = 1000 // Default max entries
+	}
 	return &lruCache{
 		maxEntries: maxEntries,
 		lru:        newLRUList(),
@@ -19,6 +24,9 @@ func NewLRUCache(maxEntries int) engine.Cache {
 }
 
 func (cache *lruCache) Get(key string) ([]byte, bool) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
 	entry, exists := cache.entries[key]
 	if !exists {
 		return nil, false
@@ -29,6 +37,9 @@ func (cache *lruCache) Get(key string) ([]byte, bool) {
 }
 
 func (cache *lruCache) Put(key string, value []byte) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
 	if entry, exists := cache.entries[key]; exists {
 		entry.value = value
 		cache.lru.moveToFront(entry.node)
@@ -51,6 +62,9 @@ func (cache *lruCache) Put(key string, value []byte) {
 }
 
 func (cache *lruCache) Delete(key string) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
 	entry, exists := cache.entries[key]
 	if !exists {
 		return
@@ -61,6 +75,9 @@ func (cache *lruCache) Delete(key string) {
 }
 
 func (cache *lruCache) Clear() {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
 	cache.entries = make(map[string]*lruEntry)
 	cache.lru.clear()
 }
