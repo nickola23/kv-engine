@@ -1,103 +1,169 @@
 package probabilistic
 
 import (
+	"encoding/binary"
 	"fmt"
-	"sync"
+
 	"KVengine-NASP/pkg/types"
 )
 
-// Manages multiple named Bloom Filter instances.
-type BloomStore struct {
-	mu      sync.RWMutex
-	filters map[string]*BloomFilter
-}
+type bloomOp uint8
 
-// Initializes an empty Bloom Store.
+const (
+	opCreate bloomOp = 0
+	opAdd    bloomOp = 1
+	opSnap   bloomOp = 2
+	opDelete bloomOp = 3
+)
+
+type BloomStore struct{}
+
 func NewBloomStore() *BloomStore {
-	return &BloomStore{
-		filters: make(map[string]*BloomFilter),
-	}
+	return &BloomStore{}
 }
 
-// Creates a new Bloom Filter instance with provided parameters:
-// - expected: expected number of elements
-// - false_positive: false positive probability in parts per million
-func (store *BloomStore) Create(name string, parameters map[string]int) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	
-	if _, exists := store.filters[name]; exists {
-		return types.New(types.ErrInvalidConfig, "bloom.create", fmt.Errorf("bloom filter with name '%s' already exists", name))
-	}
-	
-	expectedElements, exists := parameters["expected"]
-	if !exists || expectedElements <= 0 {
-		return types.New(types.ErrInvalidConfig, "bloom.create", fmt.Errorf("invalid parameter 'expected': %d", expectedElements))
+// Operation Encoding Layout:
+// | op(1B) | payloadLen(8B) | payload |
+func encodeOp(op bloomOp, payload []byte) []byte {
+	size := 1 + 8 + len(payload)
+	out := make([]byte, size)
+
+	out[0] = byte(op)
+	binary.LittleEndian.PutUint64(out[1:9], uint64(len(payload)))
+	copy(out[9:], payload)
+
+	return out
+}
+
+// Operation Decoding Layout:
+// | op(1B) | payloadLen(8B) | payload |
+func decodeOp(data []byte) (bloomOp, []byte, error) {
+	if len(data) < 9 {
+		return 0, nil, types.New(types.ErrCorruptedData, "bloom.decode", nil)
 	}
 
-	falsePositivePPM, exists := parameters["false_positive"]
-	if !exists || falsePositivePPM <= 0 {
-		return types.New(types.ErrInvalidConfig, "bloom.create", fmt.Errorf("invalid parameter 'false_positive': %d", falsePositivePPM))
+	op := bloomOp(data[0])
+	payloadLen := binary.LittleEndian.Uint64(data[1:9])
+
+	if uint64(len(data[9:])) != payloadLen {
+		return 0, nil, types.New(types.ErrCorruptedData, "bloom.decode", nil)
 	}
 
-	// Convert PPM to probability value
-	falsePositiveRate := float64(falsePositivePPM) / 1_000_000.0
+	return op, data[9:], nil
+}
 
-	bloomFilter, err := NewBloomFilter(uint64(expectedElements), falsePositiveRate)
+// Build CREATE operation.
+// params must include "expected" and "false_positive".
+func (s *BloomStore) BuildCreatePayload(params map[string]int) ([]byte, error) {
+	expected, ok := params["expected"]
+	if !ok || expected <= 0 {
+		return nil, types.New(types.ErrInvalidConfig, "bloom.createPayload", nil)
+	}
+
+	falsePPM, ok := params["false_positive"]
+	if !ok || falsePPM <= 0 {
+		return nil, types.New(types.ErrInvalidConfig, "bloom.createPayload", nil)
+	}
+
+	payload := make([]byte, 16)
+
+	binary.LittleEndian.PutUint64(payload[0:8], uint64(expected))
+	binary.LittleEndian.PutUint64(payload[8:16], uint64(falsePPM))
+
+	return payload, nil
+}
+
+// CREATE payload:
+// | expected(8B) | falsePositivePPM(8B) |
+func (s *BloomStore) CreateOp(expected uint64, falsePositivePPM uint64) []byte {
+	payload := make([]byte, 16)
+	binary.LittleEndian.PutUint64(payload[0:8], expected)
+	binary.LittleEndian.PutUint64(payload[8:16], falsePositivePPM)
+
+	return encodeOp(opCreate, payload)
+}
+
+// ADD payload:
+// | raw data |
+func (s *BloomStore) AddOp(data []byte) []byte {
+	return encodeOp(opAdd, data)
+}
+
+// DELETE payload:
+// | serialized bloom |
+func (s *BloomStore) DeleteOp() []byte {
+	return encodeOp(opDelete, nil)
+}
+
+// SNAPSHOT payload:
+// empty
+func (s *BloomStore) SnapshotOp(serialized []byte) []byte {
+	return encodeOp(opSnap, serialized)
+}
+
+
+// Reconstruct BloomFilter from ordered records.
+// Records MUST be sorted oldest → newest.
+func (s *BloomStore) Reconstruct(records []types.Record) (*BloomFilter, error) {
+	var bf *BloomFilter
+
+	for _, r := range records {
+		op, payload, err := decodeOp(r.Value)
+		if err != nil {
+			return nil, err
+		}
+
+		switch op {
+		case opCreate:
+			if len(payload) != 16 {
+				return nil, types.New(types.ErrCorruptedData, "bloom.reconstruct", nil)
+			}
+
+			expected := binary.LittleEndian.Uint64(payload[0:8])
+			falsePPM := binary.LittleEndian.Uint64(payload[8:16])
+
+			p := float64(falsePPM) / 1_000_000.0
+
+			bf, err = NewBloomFilter(expected, p)
+			if err != nil {
+				return nil, err
+			}
+
+		case opAdd:
+			if bf == nil {
+				return nil, types.New(types.ErrCorruptedData, "bloom.reconstruct", fmt.Errorf("add before create"))
+			}
+			bf.Add(payload)
+
+		case opSnap:
+			restored, err := DeserializeBloom(payload)
+			if err != nil {
+				return nil, err
+			}
+			bf = restored
+
+		case opDelete:
+			bf = nil
+		}
+	}
+
+	if bf == nil {
+		return nil, types.New(types.ErrKeyNotFound, "bloom.reconstruct", nil)
+	}
+
+	return bf, nil
+}
+
+// Query logic:
+// Engine must fetch all records for name, then call this.
+func (s *BloomStore) QueryFromWrapped(records []types.Record, data []byte) (uint64, error) {
+	bf, err := s.Reconstruct(records)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	store.filters[name] = bloomFilter
-	return nil
-}
-
-// Deletes a Bloom Filter instance by name.
-func (store *BloomStore) Delete(name string) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	
-	if _, exists := store.filters[name]; !exists {
-		return types.New(types.ErrKeyNotFound, "bloom.delete", fmt.Errorf("bloom filter with name '%s' not found", name))
-	}
-	delete(store.filters, name)
-	return nil
-}
-
-// Inserts data into the specified Bloom Filter instance.
-func (store *BloomStore) Add(name string, data []byte) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-
-	bloomFilter, exists := store.filters[name]
-	if !exists {
-		return types.New(types.ErrKeyNotFound, "bloom.add", fmt.Errorf("bloom filter with name '%s' not found", name))
-	}
-
-	bloomFilter.Add(data)
-	return nil
-}
-
-// Checks if data might exist in the specified Bloom Filter.
-// Returns 1 if it might exist, 0 if it definitely does not.
-func (store *BloomStore) Query(name string, data []byte) (uint64, error) {
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	
-	bloomFilter, exists := store.filters[name]
-	if !exists {
-		return 0, types.New(types.ErrKeyNotFound, "bloom.query", fmt.Errorf("bloom filter with name '%s' not found", name))
-	}
-
-	if bloomFilter.MightContain(data) {
+	if bf.MightContain(data) {
 		return 1, nil
 	}
-
 	return 0, nil
-}
-
-// Checks if a Bloom Filter with the given name exists.
-func (store *BloomStore) Exists(name string) bool {
-	_, ok := store.filters[name]
-	return ok
 }

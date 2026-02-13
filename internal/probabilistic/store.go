@@ -1,150 +1,147 @@
 package probabilistic
 
 import (
-	"KVengine-NASP/pkg/types"
+	"encoding/binary"
 	"fmt"
+
+	"KVengine-NASP/pkg/types"
 )
 
-// Types of probabilistic data structures.
+type structureType uint8
+
 const (
-	BloomType   = "bloom"
-	CMSType     = "cms"
-	HLLType     = "hll"
-	SimHashType = "simhash"
+	typeBloom   structureType = 1
+	typeCMS     structureType = 2
+	typeHLL     structureType = 3
+	typeSimHash structureType = 4
 )
 
-// Central store managing multiple probabilistic data structures.
 type ProbabilisticStore struct {
-	bloomStore   *BloomStore
-	cmsStore     *CMSStore
-	hllStore     *HLLStore
-	simHashStore *SimHashStore
-	types        map[string]string
+	bloom   *BloomStore
+	cms     *CMSStore
+	hll     *HLLStore
+	simhash *SimHashStore
 }
 
-// Initializes a new Probabilistic Store with the given hash seed for HLL and SimHash.
 func NewProbabilisticStore(hashSeed uint64) *ProbabilisticStore {
 	return &ProbabilisticStore{
-		bloomStore:   NewBloomStore(),
-		cmsStore:     NewCMSStore(),
-		hllStore:     NewHLLStore(hashSeed),
-		simHashStore: NewSimHashStore(hashSeed),
-		types:        make(map[string]string),
+		bloom:   NewBloomStore(),
+		cms:     NewCMSStore(),
+		hll:     NewHLLStore(hashSeed),
+		simhash: NewSimHashStore(hashSeed),
 	}
 }
 
-// Creates a new probabilistic data structure instance based on type parameter:
-// - type: 1 for Bloom Filter, 2 for Count-Min Sketch, 3 for HyperLogLog, 4 for SimHash
-func (store *ProbabilisticStore) Create(name string, params map[string]int) error {
+// Universal Encoding Layout:
+// | structType(1B) | op(1B) | payloadLen(8B) | payload |
+func wrapOp(st structureType, op uint8, payload []byte) []byte {
+	size := 1 + 1 + 8 + len(payload)
+	out := make([]byte, size)
 
-	// Return an error if name already exists
-	if _, exists := store.types[name]; exists {
-		return types.New(types.ErrInvalidConfig, "probabilisticStore.create", fmt.Errorf("data structure with name '%s' already exists", name))
+	out[0] = byte(st)
+	out[1] = op
+	binary.LittleEndian.PutUint64(out[2:10], uint64(len(payload)))
+	copy(out[10:], payload)
+
+	return out
+}
+
+// Universal Decoding Layout:
+// | structType(1B) | op(1B) | payloadLen(8B) | payload |
+func unwrapOp(data []byte) (structureType, uint8, []byte, error) {
+	if len(data) < 10 {
+		return 0, 0, nil, types.New(types.ErrCorruptedData, "prob.unwrap", nil)
 	}
 
-	// Determine type
+	st := structureType(data[0])
+	op := data[1]
+	length := binary.LittleEndian.Uint64(data[2:10])
+
+	if uint64(len(data[10:])) != length {
+		return 0, 0, nil, types.New(types.ErrCorruptedData, "prob.unwrap", nil)
+	}
+
+	return st, op, data[10:], nil
+}
+
+// Build CREATE operation.
+// params must include "type".
+func (p *ProbabilisticStore) Create(name string, params map[string]int) ([]byte, error) {
 	t, ok := params["type"]
 	if !ok {
-		return types.New(types.ErrInternal, "probabilisticStore.create", fmt.Errorf("missing type"))
+		return nil, types.New(types.ErrInvalidConfig, "prob.create", fmt.Errorf("missing type"))
 	}
 
-	// Create based on type
-	var typeStr string
 	switch t {
+
 	case 1:
-		typeStr = BloomType
-		err := store.bloomStore.Create(name, params)
+		payload, err := p.bloom.BuildCreatePayload(params)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		return wrapOp(typeBloom, 0, payload), nil
+
 	case 2:
-		typeStr = CMSType
-		err := store.cmsStore.Create(name, params)
+		payload, err := p.cms.BuildCreatePayload(params)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		return wrapOp(typeCMS, 0, payload), nil
+
 	case 3:
-		typeStr = HLLType
-		err := store.hllStore.Create(name, params)
+		payload, err := p.hll.BuildCreatePayload(params)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		return wrapOp(typeHLL, 0, payload), nil
+
 	case 4:
-		typeStr = SimHashType
-		err := store.simHashStore.Create(name, params)
+		payload, err := p.simhash.BuildCreatePayload(params)
 		if err != nil {
-			return err
+			return nil, err
 		}
-	default:
-		return types.New(types.ErrInternal, "probabilisticStore.create", fmt.Errorf("unknown type"))
+		return wrapOp(typeSimHash, 0, payload), nil
 	}
 
-	store.types[name] = typeStr
-	return nil
+	return nil, types.New(types.ErrInvalidConfig, "prob.create", fmt.Errorf("unknown type"))
 }
 
-// Inserts data into the specified probabilistic data structure.
-func (store *ProbabilisticStore) Add(name string, data []byte) error {
-	t, ok := store.types[name]
-	if !ok {
-		return types.New(types.ErrKeyNotFound, "probabilisticStore.add", fmt.Errorf("name not found"))
-	}
-
-	switch t {
-	case BloomType:
-		return store.bloomStore.Add(name, data)
-	case CMSType:
-		return store.cmsStore.Add(name, data)
-	case HLLType:
-		return store.hllStore.Add(name, data)
-	case SimHashType:
-		return store.simHashStore.Add(name, data)
-	}
-	return types.New(types.ErrInternal, "probabilisticStore.add", fmt.Errorf("unknown type"))
+// Build ADD operation.
+func (p *ProbabilisticStore) Add(st structureType, payload []byte) []byte {
+	return wrapOp(st, 1, payload)
 }
 
-// Deletes the specified probabilistic data structure instance.
-func (store *ProbabilisticStore) Delete(name string) error {
-	t, ok := store.types[name]
-	if !ok {
-		return types.New(types.ErrKeyNotFound, "probabilisticStore.delete", fmt.Errorf("name not found"))
-	}
-
-	var err error
-	switch t {
-	case BloomType:
-		err = store.bloomStore.Delete(name)
-	case CMSType:
-		err = store.cmsStore.Delete(name)
-	case HLLType:
-		err = store.hllStore.Delete(name)
-	case SimHashType:
-		err = store.simHashStore.Delete(name)
-	}
-
-	if err == nil {
-		delete(store.types, name)
-	}
-	return err
+// Build DELETE operation.
+func (p *ProbabilisticStore) Delete(st structureType) []byte {
+	return wrapOp(st, 3, nil)
 }
 
-// Queries the specified probabilistic data structure for the given data.
-func (store *ProbabilisticStore) Query(name string, data []byte) (uint64, error) {
-	t, ok := store.types[name]
-	if !ok {
-		return 0, types.New(types.ErrKeyNotFound, "probabilisticStore.query", fmt.Errorf("name not found"))
+// Query from ordered records.
+// Engine must pass ALL records for structure.
+func (p *ProbabilisticStore) Query(records []types.Record, data []byte) (uint64, error) {
+
+	if len(records) == 0 {
+		return 0, types.New(types.ErrKeyNotFound, "prob.query", nil)
 	}
 
-	switch t {
-	case BloomType:
-		return store.bloomStore.Query(name, data)
-	case CMSType:
-		return store.cmsStore.Query(name, data)
-	case HLLType:
-		return store.hllStore.Query(name, data)
-	case SimHashType:
-		return store.simHashStore.Query(name, data)
+	st, _, _, err := unwrapOp(records[0].Value)
+	if err != nil {
+		return 0, err
 	}
 
-	return 0, types.New(types.ErrInternal, "probabilisticStore.query", fmt.Errorf("unknown type"))
+	switch st {
+	case typeBloom:
+		return p.bloom.QueryFromWrapped(records, data)
+
+	case typeCMS:
+		return p.cms.QueryFromWrapped(records, data)
+
+	case typeHLL:
+		return p.hll.QueryFromWrapped(records, data)
+
+	case typeSimHash:
+		return p.simhash.QueryFromWrapped(records, data)
+	}
+
+	return 0, types.New(types.ErrInternal, "prob.query", fmt.Errorf("unknown structure type"))
 }
