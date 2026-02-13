@@ -1,89 +1,159 @@
 package probabilistic
 
 import (
+	"encoding/binary"
 	"fmt"
-	"sync"
+
 	"KVengine-NASP/pkg/types"
 )
 
-// Manages multiple named HyperLogLog instances.
+type hllOp uint8
+
+const (
+	hllOpCreate hllOp = 0
+	hllOpAdd    hllOp = 1
+	hllOpSnap   hllOp = 2
+	hllOpDelete hllOp = 3
+)
+
 type HLLStore struct {
-	mu      sync.RWMutex
-	filters map[string]*HyperLogLog 
 	hashSeed uint64
 }
 
-// Initializes an empty HLLStore with a given hash seed.
 func NewHLLStore(hashSeed uint64) *HLLStore {
 	return &HLLStore{
-		filters:   make(map[string]*HyperLogLog),
 		hashSeed: hashSeed,
 	}
 }
 
-// Creates new HyperLogLog with given parameters:
-// - p: precision (4 to 16)
-func (store *HLLStore) Create(name string, parameters map[string]int) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
+// Operation Encoding Layout:
+// | op(1B) | payloadLen(8B) | payload |
+func encodeHLLOp(op hllOp, payload []byte) []byte {
+	size := 1 + 8 + len(payload)
+	out := make([]byte, size)
 
-	if _, exists := store.filters[name]; exists {
-		return types.New(types.ErrInvalidConfig, "hll.create", fmt.Errorf("hll with name '%s' already exists", name))
+	out[0] = byte(op)
+	binary.LittleEndian.PutUint64(out[1:9], uint64(len(payload)))
+	copy(out[9:], payload)
+
+	return out
+}
+
+// Operation Decoding Layout:
+// | op(1B) | payloadLen(8B) | payload |
+func decodeHLLOp(data []byte) (hllOp, []byte, error) {
+	if len(data) < 9 {
+		return 0, nil, types.New(types.ErrCorruptedData, "hll.decode", nil)
 	}
 
-	precision, ok := parameters["p"]
+	op := hllOp(data[0])
+	payloadLen := binary.LittleEndian.Uint64(data[1:9])
+
+	if uint64(len(data[9:])) != payloadLen {
+		return 0, nil, types.New(types.ErrCorruptedData, "hll.decode", nil)
+	}
+
+	return op, data[9:], nil
+}
+
+// Build CREATE operation.
+// params must include "p" (precision: 4-16).
+func (s *HLLStore) BuildCreatePayload(params map[string]int) ([]byte, error) {
+	precision, ok := params["p"]
 	if !ok || precision < 4 || precision > 16 {
-		return types.New(types.ErrInvalidConfig, "hll.create", fmt.Errorf("invalid parameter 'p': %d", precision))
+		return nil, types.New(types.ErrInvalidConfig, "hll.createPayload", nil)
 	}
 
-	hll, err := NewHLL(uint8(precision), store.hashSeed)
+	payload := make([]byte, 1)
+	payload[0] = byte(precision)
+
+	return payload, nil
+}
+
+// CREATE payload:
+// | precision(1B) |
+func (s *HLLStore) CreateOp(precision uint8) []byte {
+	payload := make([]byte, 1)
+	payload[0] = precision
+
+	return encodeHLLOp(hllOpCreate, payload)
+}
+
+// ADD payload:
+// | raw data |
+func (s *HLLStore) AddOp(data []byte) []byte {
+	return encodeHLLOp(hllOpAdd, data)
+}
+
+// DELETE payload:
+// empty
+func (s *HLLStore) DeleteOp() []byte {
+	return encodeHLLOp(hllOpDelete, nil)
+}
+
+// SNAPSHOT payload:
+// | serialized hll |
+func (s *HLLStore) SnapshotOp(serialized []byte) []byte {
+	return encodeHLLOp(hllOpSnap, serialized)
+}
+
+// Reconstruct HyperLogLog from ordered records.
+// Records MUST be sorted oldest → newest.
+func (s *HLLStore) Reconstruct(records []types.Record) (*HyperLogLog, error) {
+	var hll *HyperLogLog
+
+	for _, r := range records {
+		op, payload, err := decodeHLLOp(r.Value)
+		if err != nil {
+			return nil, err
+		}
+
+		switch op {
+		case hllOpCreate:
+			if len(payload) != 1 {
+				return nil, types.New(types.ErrCorruptedData, "hll.reconstruct", nil)
+			}
+
+			precision := uint8(payload[0])
+
+			hll, err = NewHLL(precision, s.hashSeed)
+			if err != nil {
+				return nil, err
+			}
+
+		case hllOpAdd:
+			if hll == nil {
+				return nil, types.New(types.ErrCorruptedData, "hll.reconstruct", fmt.Errorf("add before create"))
+			}
+			hll.Add(payload)
+
+		case hllOpSnap:
+			restored, err := DeserializeHLL(payload)
+			if err != nil {
+				return nil, err
+			}
+			hll = restored
+
+		case hllOpDelete:
+			hll = nil
+		}
+	}
+
+	if hll == nil {
+		return nil, types.New(types.ErrKeyNotFound, "hll.reconstruct", nil)
+	}
+
+	return hll, nil
+}
+
+// Query logic:
+// Engine must fetch all records for name, then call this.
+// For HLL, data parameter is ignored - we just return cardinality.
+func (s *HLLStore) QueryFromWrapped(records []types.Record, data []byte) (uint64, error) {
+	hll, err := s.Reconstruct(records)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	store.filters[name] = hll
-	return nil
-}
-
-// Deletes a HyperLogLog instance by name.
-func (store *HLLStore) Delete(name string) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-
-	if _, exists := store.filters[name]; !exists {
-		return types.New(types.ErrKeyNotFound, "hll.delete", fmt.Errorf("hll with name '%s' not found", name))
-	}
-	delete(store.filters, name)
-	return nil
-}
-
-// Inserts data into specified HyperLogLog instance.
-func (store *HLLStore) Add(name string, data []byte) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-
-	hll, exists := store.filters[name]
-	if !exists {
-		return types.New(types.ErrKeyNotFound, "hll.add", fmt.Errorf("hll with name '%s' not found", name))
-	}
-	hll.Add(data)
-	return nil
-}
-
-// Returns estimated cardinality of the HyperLogLog.
-func (store *HLLStore) Query(name string, data []byte) (uint64, error) {
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	
-	hll, exists := store.filters[name]
-	if !exists {
-		return 0, types.New(types.ErrKeyNotFound, "hll.query", fmt.Errorf("hll with name '%s' not found", name))
-	}
 	return hll.Cardinality(), nil
-}
-
-// Checks if a HyperLogLog with the given name exists.
-func (store *HLLStore) Exists(name string) bool {
-	_, ok := store.filters[name]
-	return ok
 }

@@ -1,98 +1,166 @@
 package probabilistic
 
 import (
+	"encoding/binary"
 	"fmt"
-	"sync"
+
 	"KVengine-NASP/pkg/types"
 )
 
-// Manages multiple named Count-Min Sketch instances.
-type CMSStore struct {
-	mu      sync.RWMutex
-	filters map[string]*CountMinSketch
-}
+type cmsOp uint8
 
-// Initializes an empty Count-Min Sketch store.
+const (
+	cmsOpCreate cmsOp = 0
+	cmsOpAdd    cmsOp = 1
+	cmsOpSnap   cmsOp = 2
+	cmsOpDelete cmsOp = 3
+)
+
+type CMSStore struct{}
+
 func NewCMSStore() *CMSStore {
-	return &CMSStore{
-		filters: make(map[string]*CountMinSketch),
-	}
+	return &CMSStore{}
 }
 
-// Creates a new Count-Min Sketch instance with provided parameters:
-// - epsilon: error bound in parts per million
-// - delta: probability bound in parts per million
-func (store *CMSStore) Create(name string, parameters map[string]int) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
+// Operation Encoding Layout:
+// | op(1B) | payloadLen(8B) | payload |
+func encodeCMSOp(op cmsOp, payload []byte) []byte {
+	size := 1 + 8 + len(payload)
+	out := make([]byte, size)
 
-	if _, exists := store.filters[name]; exists {
-		return types.New(types.ErrInvalidConfig, "cms.create", fmt.Errorf("cms filter with name '%s' already exists", name))
+	out[0] = byte(op)
+	binary.LittleEndian.PutUint64(out[1:9], uint64(len(payload)))
+	copy(out[9:], payload)
+
+	return out
+}
+
+// Operation Decoding Layout:
+// | op(1B) | payloadLen(8B) | payload |
+func decodeCMSOp(data []byte) (cmsOp, []byte, error) {
+	if len(data) < 9 {
+		return 0, nil, types.New(types.ErrCorruptedData, "cms.decode", nil)
 	}
 
-	epsilonParam, exists := parameters["epsilon"]
-	if !exists || epsilonParam <= 0 {
-		return types.New(types.ErrInvalidConfig, "cms.create", fmt.Errorf("invalid parameter 'epsilon': %d", epsilonParam))
+	op := cmsOp(data[0])
+	payloadLen := binary.LittleEndian.Uint64(data[1:9])
+
+	if uint64(len(data[9:])) != payloadLen {
+		return 0, nil, types.New(types.ErrCorruptedData, "cms.decode", nil)
 	}
 
-	deltaParam, exists := parameters["delta"]
-	if !exists || deltaParam <= 0 {
-		return types.New(types.ErrInvalidConfig, "cms.create", nil)
+	return op, data[9:], nil
+}
+
+// Build CREATE operation.
+// params must include "epsilon" and "delta".
+func (s *CMSStore) BuildCreatePayload(params map[string]int) ([]byte, error) {
+	epsilon, ok := params["epsilon"]
+	if !ok || epsilon <= 0 {
+		return nil, types.New(types.ErrInvalidConfig, "cms.createPayload", nil)
 	}
 
-	epsilon := float64(epsilonParam) / 1_000_000.0
-	delta := float64(deltaParam) / 1_000_000.0
+	delta, ok := params["delta"]
+	if !ok || delta <= 0 {
+		return nil, types.New(types.ErrInvalidConfig, "cms.createPayload", nil)
+	}
 
-	cms, err := NewCountMinSketch(epsilon, delta)
+	payload := make([]byte, 16)
+
+	binary.LittleEndian.PutUint64(payload[0:8], uint64(epsilon))
+	binary.LittleEndian.PutUint64(payload[8:16], uint64(delta))
+
+	return payload, nil
+}
+
+// CREATE payload:
+// | epsilonPPM(8B) | deltaPPM(8B) |
+func (s *CMSStore) CreateOp(epsilonPPM uint64, deltaPPM uint64) []byte {
+	payload := make([]byte, 16)
+	binary.LittleEndian.PutUint64(payload[0:8], epsilonPPM)
+	binary.LittleEndian.PutUint64(payload[8:16], deltaPPM)
+
+	return encodeCMSOp(cmsOpCreate, payload)
+}
+
+// ADD payload:
+// | raw data |
+func (s *CMSStore) AddOp(data []byte) []byte {
+	return encodeCMSOp(cmsOpAdd, data)
+}
+
+// DELETE payload:
+// empty
+func (s *CMSStore) DeleteOp() []byte {
+	return encodeCMSOp(cmsOpDelete, nil)
+}
+
+// SNAPSHOT payload:
+// | serialized cms |
+func (s *CMSStore) SnapshotOp(serialized []byte) []byte {
+	return encodeCMSOp(cmsOpSnap, serialized)
+}
+
+// Reconstruct CountMinSketch from ordered records.
+// Records MUST be sorted oldest → newest.
+func (s *CMSStore) Reconstruct(records []types.Record) (*CountMinSketch, error) {
+	var cms *CountMinSketch
+
+	for _, r := range records {
+		op, payload, err := decodeCMSOp(r.Value)
+		if err != nil {
+			return nil, err
+		}
+
+		switch op {
+		case cmsOpCreate:
+			if len(payload) != 16 {
+				return nil, types.New(types.ErrCorruptedData, "cms.reconstruct", nil)
+			}
+
+			epsilonPPM := binary.LittleEndian.Uint64(payload[0:8])
+			deltaPPM := binary.LittleEndian.Uint64(payload[8:16])
+
+			epsilon := float64(epsilonPPM) / 1_000_000.0
+			delta := float64(deltaPPM) / 1_000_000.0
+
+			cms, err = NewCountMinSketch(epsilon, delta)
+			if err != nil {
+				return nil, err
+			}
+
+		case cmsOpAdd:
+			if cms == nil {
+				return nil, types.New(types.ErrCorruptedData, "cms.reconstruct", fmt.Errorf("add before create"))
+			}
+			cms.Add(payload)
+
+		case cmsOpSnap:
+			restored, err := DeserializeCMS(payload)
+			if err != nil {
+				return nil, err
+			}
+			cms = restored
+
+		case cmsOpDelete:
+			cms = nil
+		}
+	}
+
+	if cms == nil {
+		return nil, types.New(types.ErrKeyNotFound, "cms.reconstruct", nil)
+	}
+
+	return cms, nil
+}
+
+// Query logic:
+// Engine must fetch all records for name, then call this.
+func (s *CMSStore) QueryFromWrapped(records []types.Record, data []byte) (uint64, error) {
+	cms, err := s.Reconstruct(records)
 	if err != nil {
-		return err
-	}
-
-	store.filters[name] = cms
-	return nil
-}
-
-// Deletes a Count-Min Sketch instance by name.
-func (store *CMSStore) Delete(name string) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-
-	if _, exists := store.filters[name]; !exists {
-		return types.New(types.ErrKeyNotFound, "cms.delete", fmt.Errorf("cms filter with name '%s' not found", name))
-	}
-	delete(store.filters, name)
-	return nil
-}
-
-// Inserts data into the specified Count-Min Sketch.
-func (store *CMSStore) Add(name string, data []byte) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-
-	cms, exists := store.filters[name]
-	if !exists {
-		return types.New(types.ErrKeyNotFound, "cms.add", fmt.Errorf("cms filter with name '%s' not found", name))
-	}
-
-	cms.Add(data)
-	return nil
-}
-
-// Returns the estimated frequency of data from the specified Count-Min Sketch.
-func (store *CMSStore) Query(name string, data []byte) (uint64, error) {
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-
-	cms, exists := store.filters[name]
-	if !exists {
-		return 0, types.New(types.ErrKeyNotFound, "cms.query", fmt.Errorf("cms filter with name '%s' not found", name))
+		return 0, err
 	}
 
 	return cms.Estimate(data), nil
-}
-
-// Checks if a Count-Min Sketch with the given name exists.
-func (store *CMSStore) Exists(name string) bool {
-	_, ok := store.filters[name]
-	return ok
 }
