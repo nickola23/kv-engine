@@ -7,13 +7,13 @@ import (
 	"KVengine-NASP/pkg/types"
 )
 
-type structureType uint8
+type StructureType uint8
 
 const (
-	typeBloom   structureType = 1
-	typeCMS     structureType = 2
-	typeHLL     structureType = 3
-	typeSimHash structureType = 4
+	typeBloom   StructureType = 1
+	typeCMS     StructureType = 2
+	typeHLL     StructureType = 3
+	typeSimHash StructureType = 4
 )
 
 type ProbabilisticStore struct {
@@ -34,7 +34,7 @@ func NewProbabilisticStore(hashSeed uint64) *ProbabilisticStore {
 
 // Universal Encoding Layout:
 // | structType(1B) | op(1B) | payloadLen(8B) | payload |
-func wrapOp(st structureType, op uint8, payload []byte) []byte {
+func wrapOp(st StructureType, op uint8, payload []byte) []byte {
 	size := 1 + 1 + 8 + len(payload)
 	out := make([]byte, size)
 
@@ -48,12 +48,12 @@ func wrapOp(st structureType, op uint8, payload []byte) []byte {
 
 // Universal Decoding Layout:
 // | structType(1B) | op(1B) | payloadLen(8B) | payload |
-func unwrapOp(data []byte) (structureType, uint8, []byte, error) {
+func unwrapOp(data []byte) (StructureType, uint8, []byte, error) {
 	if len(data) < 10 {
 		return 0, 0, nil, types.New(types.ErrCorruptedData, "prob.unwrap", nil)
 	}
 
-	st := structureType(data[0])
+	st := StructureType(data[0])
 	op := data[1]
 	length := binary.LittleEndian.Uint64(data[2:10])
 
@@ -107,12 +107,12 @@ func (p *ProbabilisticStore) Create(name string, params map[string]int) ([]byte,
 }
 
 // Build ADD operation.
-func (p *ProbabilisticStore) Add(st structureType, payload []byte) []byte {
+func (p *ProbabilisticStore) Add(st StructureType, payload []byte) []byte {
 	return wrapOp(st, 1, payload)
 }
 
 // Build DELETE operation.
-func (p *ProbabilisticStore) Delete(st structureType) []byte {
+func (p *ProbabilisticStore) Delete(st StructureType) []byte {
 	return wrapOp(st, 3, nil)
 }
 

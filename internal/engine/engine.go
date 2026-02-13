@@ -1,9 +1,8 @@
 package engine
 
 import (
-	"sort"
 	"strings"
-	"time"
+	// "time"
 
 	"KVengine-NASP/internal/config"
 	"KVengine-NASP/internal/memtable"
@@ -45,40 +44,107 @@ Key-Value Engine Operations
 */
 
 func (e *KVEngine) Put(key string, value []byte) error {
-	e.memtable.Put(key, value)
+	// Don't allow direct PUT on probabilistic structures
+	if isProbKey(key) {
+		return types.New(types.ErrInvalidConfig, "engine.put", nil)
+	}
+
+	record := types.Record{
+		Key:   key,
+		Value: value,
+	}
+
+	if err := e.wal.Append(record); err != nil {
+		return err
+	}
+
+	// Write to memtable - check for errors
 	return nil
+	// return e.memtable.Put(key, value, false, 0)
 }
 
 func (e *KVEngine) Get(key string) ([]byte, error) {
-	rec, ok := e.memtable.Get(key)
-	if !ok {
-		return nil, types.New(types.ErrKeyNotFound, "key not found", nil)
+	// Don't allow direct GET on probabilistic structures
+	if isProbKey(key) {
+		return nil, types.New(types.ErrInvalidConfig, "engine.get", nil)
 	}
+
+	rec, ok := e.memtable.Get(key)
+	if ok && !rec.Tombstone {
+		return rec.Value, nil
+	}
+
+	// Search in LSM tree
+	rec, found, err := e.lsm.Search(key)
+	if err != nil {
+		return nil, err
+	}
+
+	if !found || rec.Tombstone {
+		return nil, types.New(types.ErrKeyNotFound, "engine.get", nil)
+	}
+
 	return rec.Value, nil
 }
 
 func (e *KVEngine) Delete(key string) error {
-	_, ok := e.memtable.Get(key)
-	if !ok {
-		return types.New(types.ErrKeyNotFound, "key not found", nil)
+	// Don't allow direct DELETE on probabilistic structures
+	if isProbKey(key) {
+		return types.New(types.ErrInvalidConfig, "engine.delete", nil)
 	}
 
-	e.memtable.Delete(key)
+	record := types.Record{
+		Key:       key,
+		Tombstone: true,
+	}
+
+	if err := e.wal.Append(record); err != nil {
+		return err
+	}
+
+	// Delete memtable - check for errors
 	return nil
+	// return e.memtable.Put(key, value, true, 0)
 }
 
 func (e *KVEngine) PrefixIterate(prefix string) (Iterator, error) {
+	// Don't iterate over probabilistic structures
+	if isProbKey(prefix) || strings.HasPrefix(probPrefix, prefix) {
+		return nil, types.New(types.ErrInvalidConfig, "engine.prefixIterate", nil)
+	}
+
 	records := scan.Prefix(e.memtable.All(), prefix)
 	return scan.NewSliceIterator(records), nil
 }
 
 func (e *KVEngine) RangeIterate(min string, max string) (Iterator, error) {
+	// Don't iterate over probabilistic structures
+	if isProbKey(min) || isProbKey(max) {
+		return nil, types.New(types.ErrInvalidConfig, "engine.rangeIterate", nil)
+	}
+
 	records := scan.Range(e.memtable.All(), min, max)
 	return scan.NewSliceIterator(records), nil
 }
 
 func (e *KVEngine) BatchWrite(entries []types.Record) error {
-	return types.New(types.ErrKeyNotFound, "prefix scan not implemented", nil)
+	for _, entry := range entries {
+		// Don't allow batch write on probabilistic structures
+		if isProbKey(entry.Key) {
+			return types.New(types.ErrInvalidConfig, "engine.batchWrite", nil)
+		}
+
+		if err := e.wal.Append(entry); err != nil {
+			return err
+		}
+
+		// BatchWrite to memtable - check for errors
+		return nil
+		// if err := e.memtable.Put(entry.Key, entry.Value, entry.Tombstone, 0); err != nil {
+		// 	return err
+		// }
+	}
+	return nil
 }
 
 func New(cfg config.Config) Engine {
@@ -89,6 +155,11 @@ func New(cfg config.Config) Engine {
 }
 
 func (e *KVEngine) PrefixScan(prefix string, pageNumber int, pageSize int) ([]types.Record, error) {
+	// Don't scan probabilistic structures
+	if isProbKey(prefix) || strings.HasPrefix(probPrefix, prefix) {
+		return nil, types.New(types.ErrInvalidConfig, "engine.prefixScan", nil)
+	}
+
 	records := e.memtable.All()
 	filtered := scan.Prefix(records, prefix)
 
@@ -96,6 +167,11 @@ func (e *KVEngine) PrefixScan(prefix string, pageNumber int, pageSize int) ([]ty
 }
 
 func (e *KVEngine) RangeScan(min string, max string, pageNumber int, pageSize int) ([]types.Record, error) {
+	// Don't scan probabilistic structures
+	if isProbKey(min) || isProbKey(max) {
+		return nil, types.New(types.ErrInvalidConfig, "engine.rangeScan", nil)
+	}
+
 	records := e.memtable.All()
 	filtered := scan.Range(records, min, max)
 
@@ -103,11 +179,18 @@ func (e *KVEngine) RangeScan(min string, max string, pageNumber int, pageSize in
 }
 
 func (e *KVEngine) DeleteRange(min string, max string) error {
+	// Don't delete range over probabilistic structures
+	if isProbKey(min) || isProbKey(max) {
+		return types.New(types.ErrInvalidConfig, "engine.deleteRange", nil)
+	}
+
 	records := e.memtable.All()
 
 	for _, record := range records {
 		if record.Key >= min && record.Key <= max {
-			e.memtable.Delete(record.Key)
+			if err := e.Delete(record.Key); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -137,162 +220,140 @@ func isProbKey(key string) bool {
 }
 
 // Creates a new probabilistic data structure.
-// ttl: optional time-to-live in seconds (0 = no expiration)
-func (e *KVEngine) CreateProb(name string, params map[string]int, ttl int64) error {
+// params must include "type": 1=Bloom, 2=CMS, 3=HLL, 4=SimHash
+// Plus structure-specific parameters.
+func (e *KVEngine) CreateProb(name string, params map[string]int) error {
 
 	key := probPrefix + name
 
+	// Build CREATE operation payload
 	payload, err := e.probStore.Create(name, params)
 	if err != nil {
 		return err
 	}
 
-	// Calculate absolute expiration time if TTL is set
-	var expiresAt int64
-	if ttl > 0 {
-		expiresAt = time.Now().Unix() + ttl
-	}
-
 	record := types.Record{
-		Key:       key,
-		Value:     payload,
-		Tombstone: false,
-		TTL:       expiresAt,
-		Timestamp: time.Now().Unix(),
+		Key:   key,
+		Value: payload,
 	}
 
+	// Write to WAL
 	if err := e.wal.Append(record); err != nil {
 		return err
 	}
 
-	e.memtable.Put(key, payload)
+	// Write to memtable - check for errors
 	return nil
+	// return e.memtable.Put(key, value, false, 0)
 }
 
 // Adds data to the specified probabilistic data structure.
-// ttl: optional time-to-live in seconds (0 = no expiration)
-func (e *KVEngine) AddProb(name string, structureType uint8, data []byte, ttl int64) error {
+// structureType: 1=Bloom, 2=CMS, 3=HLL, 4=SimHash
+func (e *KVEngine) AddProb(name string, structureType uint8, data []byte) error {
 
 	key := probPrefix + name
 
+	// Build ADD operation payload
 	payload := e.probStore.Add(probabilistic.StructureType(structureType), data)
 
-	// Calculate absolute expiration time if TTL is set
-	var expiresAt int64
-	if ttl > 0 {
-		expiresAt = time.Now().Unix() + ttl
-	}
-
 	record := types.Record{
-		Key:       key,
-		Value:     payload,
-		Tombstone: false,
-		TTL:       expiresAt,
-		Timestamp: time.Now().Unix(),
+		Key:   key,
+		Value: payload,
 	}
 
+	// Write to WAL
 	if err := e.wal.Append(record); err != nil {
 		return err
 	}
 
-	e.memtable.Put(key, payload)
+	// Append to memtable (not replace!)
 	return nil
+	// return e.memtable.Put(key, payload, false, 0)
 }
 
 // Deletes the specified probabilistic data structure.
+// structureType: 1=Bloom, 2=CMS, 3=HLL, 4=SimHash
 func (e *KVEngine) DeleteProb(name string, structureType uint8) error {
 
 	key := probPrefix + name
 
+	// Build DELETE operation payload
 	payload := e.probStore.Delete(probabilistic.StructureType(structureType))
 
 	record := types.Record{
-		Key:       key,
-		Value:     payload,
-		Tombstone: true,
-		TTL:       0,
-		Timestamp: time.Now().Unix(),
+		Key:   key,
+		Value: payload,
 	}
 
+	// Write to WAL
 	if err := e.wal.Append(record); err != nil {
 		return err
 	}
 
-	e.memtable.Put(key, payload)
+	// Write DELETE operation to memtable - check for errors
 	return nil
+	// return e.memtable.Put(key, payload, false, 0)
 }
 
 // Queries the specified probabilistic data structure with the given data.
+// Returns:
+// - Bloom: 1 if might contain, 0 if definitely not
+// - CMS: estimated frequency count
+// - HLL: estimated cardinality
+// - SimHash: Hamming distance from stored fingerprint
 func (e *KVEngine) QueryProb(name string, data []byte) (uint64, error) {
 
 	key := probPrefix + name
 
+	// Collect all operation records for this structure
 	records, err := e.collectProbRecords(key)
 	if err != nil {
 		return 0, err
 	}
 
-	// Filter out expired records BEFORE passing to probStore
-	validRecords := filterExpiredRecords(records)
-	
-	if len(validRecords) == 0 {
-		return 0, types.New(types.ErrKeyNotFound, "engine.queryProb", nil)
-	}
-
-	return e.probStore.Query(validRecords, data)
+	// Reconstruct and query
+	return e.probStore.Query(records, data)
 }
 
-// Collects ALL records for a probabilistic data structure from all storage layers.
-// Returns records sorted from oldest to newest (required for merge operator).
+// Collects all operation records for a probabilistic data structure.
+// Returns records sorted from oldest to newest.
 func (e *KVEngine) collectProbRecords(key string) ([]types.Record, error) {
 
 	var all []types.Record
 
-	// 1. Get ALL records from memtable (may have multiple versions)
-	memRecords := e.memtable.GetAll(key)
-	all = append(all, memRecords...)
+	// 1. Collect from LSM tree (older records)
 
-	// 2. Get ALL records from LSM tree (all levels)
-	// IMPORTANT: LSM.SearchAll() must return ALL records with this key,
-	// not just the first match!
-	lsmRecords, err := e.lsm.SearchAll(key)
+	// Note: GetAll not implemented so code is commented out, but this is the intended logic.
+	/*
+	lsmRecords, err := e.lsm.GetAll(key)
 	if err != nil {
 		return nil, err
 	}
 	all = append(all, lsmRecords...)
 
+	// 2. Collect from memtable (newer records)
+	memRecords := e.memtable.GetAll(key)
+	all = append(all, memRecords...)
+
 	if len(all) == 0 {
 		return nil, types.New(types.ErrKeyNotFound, "engine.collectProb", nil)
 	}
+	*/
 
-	// 3. Sort records by timestamp: oldest → newest
-	// This is CRITICAL for merge operator correctness
-	sort.Slice(all, func(i, j int) bool {
-		return all[i].Timestamp < all[j].Timestamp
-	})
+	// Records should already be in correct order:
+	// LSM (older) → memtable (newer)
+	// This is critical for correct reconstruction!
 
 	return all, nil
 }
 
-// Filters out expired records based on TTL.
-// This implements the TTL check BEFORE reconstruction.
-func filterExpiredRecords(records []types.Record) []types.Record {
-	currentTime := time.Now().Unix()
-	validRecords := make([]types.Record, 0, len(records))
-
-	for _, r := range records {
-		if !isExpired(r) {
-			validRecords = append(validRecords, r)
-		}
-	}
-
-	return validRecords
-}
-
 // Checks if a record is expired based on its TTL.
+// Not used for now, but kept for future TTL implementation.
 func isExpired(r types.Record) bool {
-	if r.TTL == 0 {
-		return false
-	}
-	return time.Now().Unix() > r.TTL
+	// Note: TTL not implemented yet, so this always returns false.
+	// if r.TTL == 0 {
+	// 	return false
+	// }
+	// return time.Now().Unix() > r.TTL
+	return false
 }
