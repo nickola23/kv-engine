@@ -23,6 +23,7 @@ package lsm
 import (
 	"KVengine-NASP/internal/config"
 	"KVengine-NASP/pkg/types"
+	"KVengine-NASP/internal/block"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,14 +37,14 @@ type Tree struct {
 	levels    []*Level
 	comp      Compactor
 	cfg       config.Config
-	bm        blockManager
+	bm        *block.FileBlockManager
 	blockSize int    // block size in bytes (from config)
 	counter   uint64
 }
 
 // NewTree creates a fully initialised LSM Tree using the provided BlockManager
 // and configuration, then reloads any SSTables persisted from a previous run.
-func NewTree(cfg config.Config, bm blockManager) (*Tree, error) {
+func NewTree(cfg config.Config, bm *block.FileBlockManager) (*Tree, error) {
 	maxLevels := cfg.LSM.MaxLevels
 	if maxLevels < 1 {
 		maxLevels = 5

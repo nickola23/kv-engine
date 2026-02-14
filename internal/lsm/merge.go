@@ -2,6 +2,7 @@ package lsm
 
 import (
 	"KVengine-NASP/pkg/types"
+	"KVengine-NASP/internal/block"
 	"sort"
 	"time"
 )
@@ -15,7 +16,7 @@ import (
 //   - Expired TTL records (now > Timestamp+TTL) are always dropped.
 //   - Tombstones are preserved unless isDeepest is true: on the last level
 //     there is no older version below, so tombstones can be safely dropped.
-func mergeTables(bm blockManager, blockSize int, tables []*Handle, isDeepest bool) ([]types.Record, error) {
+func mergeTables(bm *block.FileBlockManager, blockSize int, tables []*Handle, isDeepest bool) ([]types.Record, error) {
 	all := make([]types.Record, 0, 256)
 
 	for _, h := range tables {

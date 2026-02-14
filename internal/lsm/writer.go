@@ -15,6 +15,7 @@ package lsm
 import (
 	"KVengine-NASP/internal/config"
 	"KVengine-NASP/internal/sstable"
+	"KVengine-NASP/internal/block"
 	"KVengine-NASP/pkg/types"
 	"fmt"
 	"os"
@@ -23,7 +24,7 @@ import (
 // writeSSTable writes a sorted, de-duplicated slice of records as a new SSTable
 // at pathPrefix, using the existing sstable package writers.
 // Creates: .data, .index, .summary, .filter, .merkle files.
-func writeSSTable(records []types.Record, level int, pathPrefix string, cfg config.Config) (*Handle, error) {
+func writeSSTable(bm *block.FileBlockManager, records []types.Record, level int, pathPrefix string, cfg config.Config) (*Handle, error) {
 	if len(records) == 0 {
 		return nil, types.New(types.ErrInternal, "lsm.writeSSTable",
 			fmt.Errorf("cannot write empty SSTable"))
@@ -33,14 +34,14 @@ func writeSSTable(records []types.Record, level int, pathPrefix string, cfg conf
 	summaryStep := cfg.SSTable.SummaryStep
 
 	// Data writer
-	dataWriter, err := sstable.NewDataWriter(pathPrefix+".data", blockSizeKB)
+	dataWriter, err := sstable.NewDataWriter(pathPrefix+".data", blockSizeKB, bm)
 	if err != nil {
 		return nil, types.New(types.ErrIO, "lsm.writeSSTable.data",
 			fmt.Errorf("create data writer: %w", err))
 	}
 
 	// Index writer
-	indexWriter, err := sstable.NewIndexWriter(pathPrefix + ".index")
+	indexWriter, err := sstable.NewIndexWriter(pathPrefix + ".index", bm)
 	if err != nil {
 		dataWriter.Close()
 		return nil, types.New(types.ErrIO, "lsm.writeSSTable.index",
@@ -48,7 +49,7 @@ func writeSSTable(records []types.Record, level int, pathPrefix string, cfg conf
 	}
 
 	// Summary writer
-	summaryWriter, err := sstable.NewSummaryWriter(pathPrefix+".summary", summaryStep)
+	summaryWriter, err := sstable.NewSummaryWriter(pathPrefix+".summary", summaryStep, bm)
 	if err != nil {
 		dataWriter.Close()
 		indexWriter.Close()

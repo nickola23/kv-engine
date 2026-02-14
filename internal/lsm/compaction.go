@@ -85,7 +85,7 @@ func (c *SizeTieredCompactor) Compact(t *Tree, li int) error {
 
 	// Write the merged SSTable onto the next level.
 	path := t.nextPath(li + 1)
-	handle, err := writeSSTable(merged, li+1, path, t.cfg)
+	handle, err := writeSSTable(t.bm, merged, li+1, path, t.cfg)
 	if err != nil {
 		return types.New(types.ErrCompaction, "SizeTieredCompactor.Compact",
 			fmt.Errorf("write merged SSTable at level %d: %w", li+1, err))
@@ -205,7 +205,7 @@ func (c *LeveledCompactor) Compact(t *Tree, li int) error {
 	}
 
 	path := t.nextPath(li + 1)
-	handle, err := writeSSTable(merged, li+1, path, t.cfg)
+	handle, err := writeSSTable(t.bm, merged, li+1, path, t.cfg)
 	if err != nil {
 		return types.New(types.ErrCompaction, "LeveledCompactor.Compact",
 			fmt.Errorf("write merged SSTable at level %d: %w", li+1, err))

@@ -24,6 +24,7 @@ package lsm
 import (
 	"KVengine-NASP/internal/sstable"
 	"KVengine-NASP/internal/sstable/encoding"
+	"KVengine-NASP/internal/block"
 	"KVengine-NASP/pkg/types"
 	"bytes"
 	"compress/gzip"
@@ -43,15 +44,15 @@ type blockManager interface {
 // dataBlockReader reads one SSTable data block at a time through BlockManager.
 // It maintains a carry buffer for SSTable blocks that span multiple disk blocks.
 type dataBlockReader struct {
-	bm        blockManager
+	bm        *block.FileBlockManager
 	path      string
 	blockSize int
-	diskBlock uint64      // next disk-block index to read from BlockManager
-	carry     []byte      // unconsumed bytes from previously read disk blocks
-	done      bool        // true once BlockManager signals no more data
+	diskBlock uint64 // next disk-block index to read from BlockManager
+	carry     []byte // unconsumed bytes from previously read disk blocks
+	done      bool   // true once BlockManager signals no more data
 }
 
-func newDataBlockReader(bm blockManager, path string, blockSize int) *dataBlockReader {
+func newDataBlockReader(bm *block.FileBlockManager, path string, blockSize int) *dataBlockReader {
 	return &dataBlockReader{
 		bm:        bm,
 		path:      path,
@@ -120,7 +121,7 @@ func (r *dataBlockReader) readSSTableBlock() ([]byte, error) {
 
 // fetchDiskBlock reads the next disk block from BlockManager and appends it to carry.
 func (r *dataBlockReader) fetchDiskBlock() error {
-	data, err := r.bm.ReadBlock(r.path, r.diskBlock)
+	data, err := r.bm.ReadBlock(r.path, block.BlockID(r.diskBlock))
 	if err != nil {
 		r.done = true
 		return err
@@ -170,7 +171,8 @@ func decompressBlock(compressed []byte) ([]byte, error) {
 
 // decodeBlock decodes all records from one decompressed SSTable block.
 // Format: uvarint(count) | record* where each record is:
-//   byte(tombstone) | delta_key | uvarint(value_len) | value_bytes
+//
+//	byte(tombstone) | delta_key | uvarint(value_len) | value_bytes
 func decodeBlock(data []byte) ([]types.Record, error) {
 	r := bytes.NewReader(data)
 
@@ -211,7 +213,7 @@ func decodeBlock(data []byte) ([]types.Record, error) {
 }
 
 // readAllRecords reads every record from a .data file block by block.
-func readAllRecords(bm blockManager, dataPath string, blockSize int) ([]types.Record, error) {
+func readAllRecords(bm *block.FileBlockManager, dataPath string, blockSize int) ([]types.Record, error) {
 	return newDataBlockReader(bm, dataPath, blockSize).readAll()
 }
 
@@ -219,7 +221,7 @@ func readAllRecords(bm blockManager, dataPath string, blockSize int) ([]types.Re
 
 // searchTable searches for key in a single SSTable.
 // Read path: Bloom Filter → Index (via sstable.IndexReader) → Data (via BlockManager).
-func searchTable(bm blockManager, blockSize int, h *Handle, key string) (types.Record, bool, error) {
+func searchTable(bm *block.FileBlockManager, blockSize int, h *Handle, key string) (types.Record, bool, error) {
 	// 1. Bloom filter — skip if key is definitely absent.
 	bloom, err := sstable.ReadBloomFilter(h.path+".filter", 7)
 	if err == nil && !bloom.MightContain(key) {
@@ -228,7 +230,7 @@ func searchTable(bm blockManager, blockSize int, h *Handle, key string) (types.R
 
 	// 2. Index scan — find the best data-file offset for key.
 	//    sstable.IndexReader reads one entry at a time (sequential, not all-in-memory).
-	ir, err := sstable.NewIndexReader(h.path + ".index")
+	ir, err := sstable.NewIndexReader(h.path+".index", bm)
 	if err != nil {
 		return types.Record{}, false, nil // no index = can't search
 	}
@@ -287,7 +289,7 @@ func searchTable(bm blockManager, blockSize int, h *Handle, key string) (types.R
 // ─── Prefix / range scan ─────────────────────────────────────────────────────
 
 // prefixScanTable returns all records in h whose key starts with prefix.
-func prefixScanTable(bm blockManager, blockSize int, h *Handle, prefix string) ([]types.Record, error) {
+func prefixScanTable(bm *block.FileBlockManager, blockSize int, h *Handle, prefix string) ([]types.Record, error) {
 	if h.maxKey != "" && h.maxKey < prefix {
 		return nil, nil
 	}
@@ -307,7 +309,7 @@ func prefixScanTable(bm blockManager, blockSize int, h *Handle, prefix string) (
 }
 
 // rangeScanTable returns all records in h with keys in [min, max].
-func rangeScanTable(bm blockManager, blockSize int, h *Handle, min, max string) ([]types.Record, error) {
+func rangeScanTable(bm *block.FileBlockManager, blockSize int, h *Handle, min, max string) ([]types.Record, error) {
 	if h.maxKey != "" && h.maxKey < min {
 		return nil, nil
 	}
@@ -335,8 +337,8 @@ func rangeScanTable(bm blockManager, blockSize int, h *Handle, min, max string) 
 
 // indexKeyRange returns the first and last key in an index file.
 // Uses sstable.IndexReader which reads one entry at a time.
-func indexKeyRange(bm blockManager, blockSize int, indexPath string) (min, max string) {
-	ir, err := sstable.NewIndexReader(indexPath)
+func indexKeyRange(bm *block.FileBlockManager, blockSize int, indexPath string) (min, max string) {
+	ir, err := sstable.NewIndexReader(indexPath, bm)
 	if err != nil {
 		return "", ""
 	}
