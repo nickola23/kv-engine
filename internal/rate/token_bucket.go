@@ -2,7 +2,7 @@ package rate
 
 import (
 	"KVengine-NASP/pkg/types"
-	"sync"
+	"encoding/binary"
 	"time"
 )
 
@@ -11,7 +11,6 @@ type TokenBucket struct {
 	tokens         int
 	refillInterval time.Duration
 	lastRefill     time.Time
-	mu             sync.Mutex
 }
 
 // Creates a new token bucket with the given capacity and refill interval.
@@ -37,9 +36,6 @@ func (tb *TokenBucket) refill() {
 // Allow checks if a token is available and deducts it if so
 // Returning true if the request is allowed.
 func (tb *TokenBucket) Allow() bool {
-	tb.mu.Lock()
-	defer tb.mu.Unlock()
-
 	tb.refill()
 
 	if tb.tokens > 0 {
@@ -49,69 +45,48 @@ func (tb *TokenBucket) Allow() bool {
 	return false
 }
 
-// Serialize encodes the token bucket state into bytes for persistence.
-// Format: [8 bytes tokens][8 bytes lastRefill timestamp]
+// Serialize encodes full bucket state.
+// Layout: [8 bytes capacity][8 bytes tokens][8 bytes refillInterval in ns][8 bytes lastRefill unix nano]
 func (tb *TokenBucket) Serialize() ([]byte, error) {
-	tb.mu.Lock()
-	defer tb.mu.Unlock()
-	if tb.tokens < 0 || tb.tokens > tb.capacity {
+	if tb.capacity <= 0 ||
+		tb.tokens < 0 ||
+		tb.tokens > tb.capacity ||
+		tb.refillInterval <= 0 {
 		return nil, types.New(types.ErrCorruptedData, "TokenBucket.Serialize", nil)
 	}
-	data := make([]byte, 16)
-	// first 8 bytes tokens, next 8 bytes timestamp
-	copy(data[0:8], intToBytes(tb.tokens))
-	copy(data[8:16], int64ToBytes(tb.lastRefill.UnixNano()))
+
+	data := make([]byte, 32)
+
+	binary.BigEndian.PutUint64(data[0:8], uint64(tb.capacity))
+	binary.BigEndian.PutUint64(data[8:16], uint64(tb.tokens))
+	binary.BigEndian.PutUint64(data[16:24], uint64(tb.refillInterval.Nanoseconds()))
+	binary.BigEndian.PutUint64(data[24:32], uint64(tb.lastRefill.UnixNano()))
+
 	return data, nil
 }
 
-// Deserialize decodes token bucket state from bytes, validating data integrity.
+// Deserialize restores bucket state from bytes.
 func (tb *TokenBucket) Deserialize(data []byte) error {
-	tb.mu.Lock()
-	defer tb.mu.Unlock()
-	if len(data) < 16 {
+	if len(data) != 32 {
 		return types.New(types.ErrCorruptedData, "TokenBucket.Deserialize", nil)
 	}
-	tokens := bytesToInt(data[0:8])
-	if tokens < 0 || tokens > tb.capacity {
+
+	capacity := int(binary.BigEndian.Uint64(data[0:8]))
+	tokens := int(binary.BigEndian.Uint64(data[8:16]))
+	refillNs := int64(binary.BigEndian.Uint64(data[16:24]))
+	lastRefill := int64(binary.BigEndian.Uint64(data[24:32]))
+
+	if capacity <= 0 ||
+		tokens < 0 ||
+		tokens > capacity ||
+		refillNs <= 0 {
 		return types.New(types.ErrCorruptedData, "TokenBucket.Deserialize", nil)
 	}
+
+	tb.capacity = capacity
 	tb.tokens = tokens
-	tb.lastRefill = time.Unix(0, bytesToInt64(data[8:16]))
+	tb.refillInterval = time.Duration(refillNs)
+	tb.lastRefill = time.Unix(0, lastRefill)
+
 	return nil
-}
-
-// Converts an int to an 8-byte big-endian representation.
-func intToBytes(i int) []byte {
-	b := make([]byte, 8)
-	for idx := 0; idx < 8; idx++ {
-		b[idx] = byte(i >> (56 - idx*8))
-	}
-	return b
-}
-
-// Converts an int64 to an 8-byte big-endian representation.
-func int64ToBytes(i int64) []byte {
-	b := make([]byte, 8)
-	for idx := 0; idx < 8; idx++ {
-		b[idx] = byte(i >> (56 - idx*8))
-	}
-	return b
-}
-
-// Converts an 8-byte big-endian representation back to an int.
-func bytesToInt(b []byte) int {
-	var val int
-	for idx := 0; idx < 8; idx++ {
-		val |= int(b[idx]) << (56 - idx*8)
-	}
-	return val
-}
-
-// Converts an 8-byte big-endian representation back to an int64.
-func bytesToInt64(b []byte) int64 {
-	var val int64
-	for idx := 0; idx < 8; idx++ {
-		val |= int64(b[idx]) << (56 - idx*8)
-	}
-	return val
 }
