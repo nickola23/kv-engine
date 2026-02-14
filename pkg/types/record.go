@@ -6,4 +6,5 @@ type Record struct {
 	Value     []byte
 	Tombstone bool
 	Timestamp int64
+	TTL       int64
 }

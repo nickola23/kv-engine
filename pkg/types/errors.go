@@ -11,12 +11,12 @@ const (
 	ErrRateLimited   ErrorCode = "RATE_LIMITED"
 	ErrInvalidConfig ErrorCode = "INVALID_CONFIG"
 
-	ErrIO         ErrorCode = "IO_ERROR"
-	ErrWAL        ErrorCode = "WAL_ERROR"
-	ErrSSTable    ErrorCode = "SSTABLE_ERROR"
-	ErrMemtable   ErrorCode = "MEMTABLE_ERROR"
-	ErrCompaction ErrorCode = "COMPACTION_ERROR"
-	ErrInternal   ErrorCode = "INTERNAL_ERROR"
+	ErrIO           ErrorCode = "IO_ERROR"
+	ErrWAL          ErrorCode = "WAL_ERROR"
+	ErrSSTable      ErrorCode = "SSTABLE_ERROR"
+	ErrMemtable     ErrorCode = "MEMTABLE_ERROR"
+	ErrCompaction   ErrorCode = "COMPACTION_ERROR"
+	ErrInternal     ErrorCode = "INTERNAL_ERROR"
 )
 
 // Formatted error including code, operation and default golang error
