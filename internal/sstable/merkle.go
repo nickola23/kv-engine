@@ -1,9 +1,11 @@
 package sstable
 
 import (
+	"KVengine-NASP/internal/block"
 	"KVengine-NASP/internal/sstable/encoding"
 	"bytes"
 	"crypto/sha256"
+	"fmt"
 	"os"
 )
 
@@ -39,6 +41,34 @@ func BuildMerkleFromData(path string) (*MerkleTree, error) {
 
 		hash := merkleHash(block)
 		leaves = append(leaves, hash)
+	}
+
+	root := buildMerkleRoot(leaves)
+
+	return &MerkleTree{
+		Root:   root,
+		Leaves: leaves,
+	}, nil
+}
+
+func BuildMerkleFromDataViaBlockManager(path string, blockMgr *block.FileBlockManager) (*MerkleTree, error) {
+	var leaves [][]byte
+	blockID := block.BlockID(0)
+
+	// Read all blocks and compute hashes
+	for {
+		blockData, err := blockMgr.ReadBlock(path, blockID)
+		if err != nil {
+			break // End of file
+		}
+
+		hash := merkleHash(blockData)
+		leaves = append(leaves, hash)
+		blockID++
+	}
+
+	if len(leaves) == 0 {
+		return nil, fmt.Errorf("no data blocks found")
 	}
 
 	root := buildMerkleRoot(leaves)
@@ -92,6 +122,43 @@ func (m *MerkleTree) WriteTo(path string) error {
 			return err
 		}
 	}
+	return nil
+}
+
+func (m *MerkleTree) WriteToViaBlockManager(path string, blockMgr *block.FileBlockManager) error {
+	var buf bytes.Buffer
+
+	// Write leaf count
+	if err := encoding.EncodeUvarint(&buf, uint64(len(m.Leaves))); err != nil {
+		return err
+	}
+
+	// Write all leaves
+	for _, h := range m.Leaves {
+		if err := encoding.EncodeUvarint(&buf, uint64(len(h))); err != nil {
+			return err
+		}
+		buf.Write(h)
+	}
+
+	// Write in blocks
+	data := buf.Bytes()
+	blockSize := int(blockMgr.BlockSize())
+	blockID := block.BlockID(0)
+
+	for offset := 0; offset < len(data); offset += blockSize {
+		end := offset + blockSize
+		if end > len(data) {
+			end = len(data)
+		}
+
+		chunk := data[offset:end]
+		if err := blockMgr.WriteBlock(path, blockID, chunk); err != nil {
+			return err
+		}
+		blockID++
+	}
+
 	return nil
 }
 
