@@ -16,7 +16,7 @@ type KVEngine struct {
 	wal       WAL
 	memtable  Memtable
 	lsmTree   LSMTree
-	cache     cache.Cache
+	cache     Cache
 	blockMgr  *block.FileBlockManager
 
 	// Optional components
@@ -40,20 +40,26 @@ type KVEngine struct {
 	immutableMemtables []Memtable
 }
 
-// NewEngine creates and initializes a new KV engine
-func NewEngine(cfg *config.Config) (*KVEngine, error) {
-	if cfg == nil {
-		return nil, types.New(types.ErrInvalidConfig, "NewEngine", fmt.Errorf("config cannot be nil"))
+// NewEngine creates and initializes a new KV engine from config file
+func NewEngine(configPath string) (*KVEngine, error) {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return nil, types.New(types.ErrInvalidConfig, "NewEngine", fmt.Errorf("failed to load config: %w", err))
+	}
+
+	// Validate configuration before proceeding
+	if err := cfg.Validate(); err != nil {
+		return nil, types.New(types.ErrInvalidConfig, "NewEngineWithConfig", fmt.Errorf("invalid config: %w", err))
 	}
 
 	engine := &KVEngine{
-		config:             cfg,
+		config:             &cfg,
 		immutableMemtables: make([]Memtable, 0),
 	}
 
 	// Initialize components in order
 	if err := engine.initialize(); err != nil {
-		return nil, types.New(types.ErrInternal, "NewEngine", fmt.Errorf("failed to initialize engine: %w", err))
+		return nil, types.New(types.ErrInternal, "NewEngineWithConfig", fmt.Errorf("failed to initialize engine: %w", err))
 	}
 
 	return engine, nil
@@ -91,7 +97,10 @@ func (e *KVEngine) initialize() error {
 
 	// TODO: Initialize RateLimiter (if enabled)
 	// if e.config.RateLimit.Enabled {
-	//     e.rateLimiter = rate.NewTokenBucket(e.config.RateLimit)
+	//     e.rateLimiter = rate.NewTokenBucket(
+	//         e.config.RateLimit.Tokens,
+	//         time.Duration(e.config.RateLimit.RefillIntervalMs) * time.Millisecond,
+	//     )
 	// }
 
 	// TODO: Initialize Snapshot Manager (if enabled)
@@ -536,6 +545,18 @@ func (e *KVEngine) DeleteRange(min string, max string) error {
 	}
 
 	return nil
+}
+
+// ClearCache clears all entries from the cache
+func (e *KVEngine) ClearCache() {
+	if e.cache != nil {
+		e.cache.Clear()
+	}
+}
+
+// GetConfig returns the current configuration
+func (e *KVEngine) GetConfig() *config.Config {
+	return e.config
 }
 
 // Helper functions
