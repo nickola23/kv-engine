@@ -1,9 +1,9 @@
 package block
 
 import (
-	"os"
 	"KVengine-NASP/pkg/types"
 	"fmt"
+	"os"
 )
 
 type FileBlockManager struct {
@@ -23,6 +23,10 @@ func NewFileBlockManager(blockSize uint64, cacheCapacity int) (*FileBlockManager
 		blockSize: blockSize,
 		cache:     NewBlockCache(cacheCapacity),
 	}, nil
+}
+
+func (bm *FileBlockManager) BlockSize() uint64 {
+	return bm.blockSize
 }
 
 func (bm *FileBlockManager) blockOffset(block BlockID) int64 {
@@ -63,7 +67,7 @@ func (bm *FileBlockManager) ReadBlock(path string, block BlockID) ([]byte, error
 // If the provided data is shorter than blockSize, the remaining bytes are filled with zeros.
 // Ensures that every block on disk has exactly blockSize bytes.
 func (bm *FileBlockManager) WriteBlock(path string, block BlockID, data []byte) error {
-	
+
 	buf := make([]byte, bm.blockSize)
 
 	if len(data) > int(bm.blockSize) {
@@ -75,7 +79,7 @@ func (bm *FileBlockManager) WriteBlock(path string, block BlockID, data []byte) 
 	}
 	copy(buf, data)
 
-	file, err := os.OpenFile(path, os.O_CREATE | os.O_WRONLY, 0644)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return types.New(
 			types.ErrIO,
