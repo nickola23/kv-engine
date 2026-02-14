@@ -3,6 +3,7 @@ package engine
 
 import (
 	"KVengine-NASP/internal/block"
+	"KVengine-NASP/internal/cache"
 	"KVengine-NASP/internal/config"
 	"KVengine-NASP/pkg/types"
 	"fmt"
@@ -15,7 +16,7 @@ type KVEngine struct {
 	wal       WAL
 	memtable  Memtable
 	lsmTree   LSMTree
-	cache     Cache
+	cache     cache.Cache
 	blockMgr  *block.FileBlockManager
 
 	// Optional components
@@ -63,11 +64,16 @@ func (e *KVEngine) initialize() error {
 	// Initialize BlockManager
 	blockSizeBytes := uint64(e.config.Block.BlockSizeKB * 1024)
 	blockCacheCapacity := e.config.BlockCache.MaxBlocks
-	
+
 	var err error
 	e.blockMgr, err = block.NewFileBlockManager(blockSizeBytes, blockCacheCapacity)
 	if err != nil {
 		return types.New(types.ErrInvalidConfig, "initialize", fmt.Errorf("failed to create block manager: %w", err))
+	}
+
+	// Initialize Cache (if enabled)
+	if e.config.Cache.Enabled {
+		e.cache = cache.NewLRUCache(e.config.Cache.MaxEntries)
 	}
 
 	// TODO: Initialize WAL
@@ -82,11 +88,6 @@ func (e *KVEngine) initialize() error {
 
 	// TODO: Initialize LSM Tree
 	// e.lsmTree = lsm.NewTree(e.config.LSM, e.sstableReader)
-
-	// TODO: Initialize Cache (if enabled)
-	// if e.config.Cache.Enabled {
-	//     e.cache = cache.NewLRU(e.config.Cache.MaxEntries)
-	// }
 
 	// TODO: Initialize RateLimiter (if enabled)
 	// if e.config.RateLimit.Enabled {
@@ -163,6 +164,11 @@ func (e *KVEngine) PutWithTTL(key string, value []byte, ttl int64) error {
 		return types.New(types.ErrMemtable, "Put", fmt.Errorf("memtable put failed: %w", err))
 	}
 
+	// Update cache with new value
+	if e.cache != nil {
+		e.cache.Put(key, value)
+	}
+
 	// WRITE PATH Step 3: Check if flush is needed and trigger it
 	if e.activeMemtable.IsFull() {
 		if err := e.performFlush(); err != nil {
@@ -195,15 +201,23 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 	if record, found := e.activeMemtable.Get(key); found {
 		// Check if tombstone
 		if record.Tombstone {
+			// Update cache with tombstone marker (store nil to indicate deleted)
+			if e.cache != nil {
+				e.cache.Delete(key)
+			}
 			return nil, types.New(types.ErrKeyNotFound, "Get", fmt.Errorf("key %s not found (tombstone)", key))
 		}
 
 		// Check TTL
 		if record.TTL > 0 && time.Now().UnixNano() > record.Timestamp+record.TTL {
+			// Key expired
+			if e.cache != nil {
+				e.cache.Delete(key)
+			}
 			return nil, types.New(types.ErrKeyExpired, "Get", fmt.Errorf("key %s expired", key))
 		}
 
-		// Add to cache
+		// Add to cache before returning
 		if e.cache != nil {
 			e.cache.Put(key, record.Value)
 		}
@@ -215,13 +229,20 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 	for i := len(e.immutableMemtables) - 1; i >= 0; i-- {
 		if record, found := e.immutableMemtables[i].Get(key); found {
 			if record.Tombstone {
+				if e.cache != nil {
+					e.cache.Delete(key)
+				}
 				return nil, types.New(types.ErrKeyNotFound, "Get", fmt.Errorf("key %s not found (tombstone)", key))
 			}
 
 			if record.TTL > 0 && time.Now().UnixNano() > record.Timestamp+record.TTL {
+				if e.cache != nil {
+					e.cache.Delete(key)
+				}
 				return nil, types.New(types.ErrKeyExpired, "Get", fmt.Errorf("key %s expired", key))
 			}
 
+			// Add to cache before returning
 			if e.cache != nil {
 				e.cache.Put(key, record.Value)
 			}
@@ -247,11 +268,17 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 
 	// Check if tombstone
 	if record.Tombstone {
+		if e.cache != nil {
+			e.cache.Delete(key)
+		}
 		return nil, types.New(types.ErrKeyNotFound, "Get", fmt.Errorf("key %s not found (tombstone)", key))
 	}
 
 	// Check TTL
 	if record.TTL > 0 && time.Now().UnixNano() > record.Timestamp+record.TTL {
+		if e.cache != nil {
+			e.cache.Delete(key)
+		}
 		return nil, types.New(types.ErrKeyExpired, "Get", fmt.Errorf("key %s expired", key))
 	}
 
@@ -468,6 +495,15 @@ func (e *KVEngine) BatchWrite(entries []types.Record) error {
 		if err := e.activeMemtable.Put(record.Key, record.Value, record.Tombstone, record.TTL); err != nil {
 			return types.New(types.ErrMemtable, "BatchWrite", fmt.Errorf("batch memtable put failed: %w", err))
 		}
+
+		// Update cache for each entry
+		if e.cache != nil {
+			if record.Tombstone {
+				e.cache.Delete(record.Key)
+			} else {
+				e.cache.Put(record.Key, record.Value)
+			}
+		}
 	}
 
 	// Check if flush is needed
@@ -590,6 +626,11 @@ func (e *KVEngine) Close() error {
 		return types.New(types.ErrInternal, "Close", fmt.Errorf("final flush failed: %w", err))
 	}
 
+	// Clear cache on shutdown
+	if e.cache != nil {
+		e.cache.Clear()
+	}
+
 	// TODO: Close WAL
 	// if closer, ok := e.wal.(io.Closer); ok {
 	//     if err := closer.Close(); err != nil {
@@ -620,4 +661,14 @@ func (e *KVEngine) CompactNow() error {
 	}
 
 	return nil
+}
+
+// GetBlockManager returns the block manager (useful for testing or debugging)
+func (e *KVEngine) GetBlockManager() *block.FileBlockManager {
+	return e.blockMgr
+}
+
+// GetCache returns the cache (useful for testing or debugging)
+func (e *KVEngine) GetCache() Cache {
+	return e.cache
 }

@@ -1,7 +1,6 @@
 package cache
 
 import (
-	"KVengine-NASP/internal/engine"
 	"sync"
 )
 
@@ -12,7 +11,14 @@ type lruCache struct {
 	mu         sync.Mutex
 }
 
-func NewLRUCache(maxEntries int) engine.Cache {
+type Cache interface {
+	Get(key string) ([]byte, bool)
+	Put(key string, value []byte)
+	Delete(key string)
+	Clear()
+}
+
+func NewLRUCache(maxEntries int) Cache {
 	if maxEntries <= 0 {
 		maxEntries = 1000 // Default max entries
 	}
