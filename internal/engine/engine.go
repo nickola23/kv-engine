@@ -2,6 +2,7 @@
 package engine
 
 import (
+	"KVengine-NASP/internal/block"
 	"KVengine-NASP/internal/config"
 	"KVengine-NASP/pkg/types"
 	"fmt"
@@ -11,11 +12,11 @@ import (
 // KVEngine is the main storage engine implementation
 type KVEngine struct {
 	// Core components
-	wal      WAL
-	memtable Memtable
-	lsmTree  LSMTree
-	cache    Cache
-	blockMgr BlockManager
+	wal       WAL
+	memtable  Memtable
+	lsmTree   LSMTree
+	cache     Cache
+	blockMgr  *block.FileBlockManager
 
 	// Optional components
 	rateLimiter        RateLimiter
@@ -59,11 +60,18 @@ func NewEngine(cfg *config.Config) (*KVEngine, error) {
 
 // initialize sets up all engine components
 func (e *KVEngine) initialize() error {
-	// TODO: Initialize BlockManager
-	// e.blockMgr = block.NewManager(e.config)
+	// Initialize BlockManager
+	blockSizeBytes := uint64(e.config.Block.BlockSizeKB * 1024)
+	blockCacheCapacity := e.config.BlockCache.MaxBlocks
+	
+	var err error
+	e.blockMgr, err = block.NewFileBlockManager(blockSizeBytes, blockCacheCapacity)
+	if err != nil {
+		return types.New(types.ErrInvalidConfig, "initialize", fmt.Errorf("failed to create block manager: %w", err))
+	}
 
 	// TODO: Initialize WAL
-	// e.wal = wal.New(e.config.Paths.WALDir, e.config.WAL)
+	// e.wal = wal.New(e.config.Paths.WALDir, e.config.WAL, e.blockMgr)
 
 	// TODO: Initialize Memtable
 	// e.activeMemtable = memtable.New(e.config.Memtable)
@@ -73,7 +81,7 @@ func (e *KVEngine) initialize() error {
 	// e.sstableReader = sstable.NewReader(e.config, e.blockMgr)
 
 	// TODO: Initialize LSM Tree
-	// e.lsmTree = lsm.NewTree(e.config.LSM)
+	// e.lsmTree = lsm.NewTree(e.config.LSM, e.sstableReader)
 
 	// TODO: Initialize Cache (if enabled)
 	// if e.config.Cache.Enabled {
@@ -225,9 +233,9 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 	// READ PATH Step 3: Search in LSM Tree (SSTables)
 	// This step includes:
 	// - Bloom Filter check (inside LSM Tree Search)
-	// - Summary check
-	// - Index lookup
-	// - Data read
+	// - Summary check (via BlockManager)
+	// - Index lookup (via BlockManager)
+	// - Data read (via BlockManager)
 	record, found, err := e.lsmTree.Search(key)
 	if err != nil {
 		return nil, types.New(types.ErrSSTable, "Get", fmt.Errorf("LSM search failed: %w", err))
@@ -319,7 +327,7 @@ func (e *KVEngine) performFlush() error {
 		// e.activeMemtable = memtable.New(e.config.Memtable)
 	}
 
-	// Write SSTable to disk
+	// Write SSTable to disk (using BlockManager internally)
 	sstHandle, err := e.sstableWriter.Write(records)
 	if err != nil {
 		return types.New(types.ErrSSTable, "performFlush", fmt.Errorf("SSTable write failed: %w", err))
@@ -378,7 +386,7 @@ func (e *KVEngine) PrefixScan(prefix string, pageNumber int, pageSize int) ([]ty
 	//     allRecords = append(allRecords, immRecords...)
 	// }
 
-	// Scan LSM tree (includes all SSTables)
+	// Scan LSM tree (includes all SSTables via BlockManager)
 	lsmRecords, err := e.lsmTree.PrefixScan(prefix)
 	if err != nil {
 		return nil, types.New(types.ErrSSTable, "PrefixScan", fmt.Errorf("LSM prefix scan failed: %w", err))
@@ -407,7 +415,7 @@ func (e *KVEngine) RangeScan(min string, max string, pageNumber int, pageSize in
 	// TODO: Scan memtables
 	// Similar to PrefixScan
 
-	// Scan LSM tree
+	// Scan LSM tree (via BlockManager)
 	lsmRecords, err := e.lsmTree.RangeScan(min, max)
 	if err != nil {
 		return nil, types.New(types.ErrSSTable, "RangeScan", fmt.Errorf("LSM range scan failed: %w", err))
