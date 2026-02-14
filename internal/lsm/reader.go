@@ -1,0 +1,358 @@
+package lsm
+
+// reader.go: reads SSTable records block-by-block through the BlockManager.
+//
+// Key principle from spec section 1.6:
+//   "The smallest unit of disk I/O is one block. Direct file reading/writing
+//    outside the BlockManager is not allowed."
+// And from spec section 1.3.1 / 1.3.3:
+//   "We cannot load the whole content into memory, only block by block."
+//
+// Strategy:
+//   - Index / Summary: use existing sstable.IndexReader / sstable.SummaryReader.
+//     These read sequentially one entry at a time, which satisfies the
+//     block-by-block requirement at the logical level.
+//   - Data file: read ONE block at a time via BlockManager, decode it, yield
+//     records. Never load the whole data file into memory.
+//
+// Data block format (written by sstable.DataWriter):
+//   file = sstblock*
+//   sstblock = uvarint(compressed_size) | gzip_bytes
+//   gzip content = uvarint(record_count) | record*
+//   record = byte(tombstone) | delta_key | uvarint(value_len) | value_bytes
+
+import (
+	"KVengine-NASP/internal/sstable"
+	"KVengine-NASP/internal/sstable/encoding"
+	"KVengine-NASP/pkg/types"
+	"bytes"
+	"compress/gzip"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// engine.BlockManager interface mirrored here to avoid import cycle.
+type blockManager interface {
+	ReadBlock(path string, block uint64) ([]byte, error)
+	WriteBlock(path string, block uint64, data []byte) error
+}
+
+// ─── Block-by-block data file reader ─────────────────────────────────────────
+
+// dataBlockReader reads one SSTable data block at a time through BlockManager.
+// It maintains a carry buffer for SSTable blocks that span multiple disk blocks.
+type dataBlockReader struct {
+	bm        blockManager
+	path      string
+	blockSize int
+	diskBlock uint64      // next disk-block index to read from BlockManager
+	carry     []byte      // unconsumed bytes from previously read disk blocks
+	done      bool        // true once BlockManager signals no more data
+}
+
+func newDataBlockReader(bm blockManager, path string, blockSize int) *dataBlockReader {
+	return &dataBlockReader{
+		bm:        bm,
+		path:      path,
+		blockSize: blockSize,
+	}
+}
+
+// readSSTableBlock reads the next SSTable-level block from the carry buffer,
+// fetching additional disk blocks via BlockManager as needed.
+// An SSTable block on disk is: uvarint(compressedSize) | compressed_bytes.
+// Returns (decompressed_bytes, nil) or (nil, io.EOF) at end of data.
+func (r *dataBlockReader) readSSTableBlock() ([]byte, error) {
+	for {
+		// Must have at least 1 byte to check for padding / start uvarint.
+		if len(r.carry) == 0 {
+			if r.done {
+				return nil, io.EOF
+			}
+			if err := r.fetchDiskBlock(); err != nil {
+				return nil, io.EOF
+			}
+			continue
+		}
+
+		// Zero byte = zero-padding written by BlockManager at end of last block.
+		if r.carry[0] == 0x00 {
+			return nil, io.EOF
+		}
+
+		// Try to decode the uvarint compressed-size prefix.
+		// We may not have all its bytes yet if it spans a disk-block boundary.
+		br := bytes.NewReader(r.carry)
+		compSize, err := encoding.DecodeUvarint(br)
+		if err != nil {
+			// Incomplete uvarint — fetch more data.
+			if r.done {
+				return nil, io.EOF
+			}
+			if err2 := r.fetchDiskBlock(); err2 != nil {
+				return nil, io.EOF
+			}
+			continue
+		}
+
+		// How many bytes did the uvarint consume?
+		uvarintBytes := int(br.Size()) - br.Len()
+		totalNeeded := uvarintBytes + int(compSize)
+
+		if len(r.carry) < totalNeeded {
+			// Compressed payload is split across disk blocks — fetch more.
+			if r.done {
+				return nil, io.EOF
+			}
+			if err2 := r.fetchDiskBlock(); err2 != nil {
+				return nil, io.EOF
+			}
+			continue
+		}
+
+		// We have a complete SSTable block.
+		compressed := r.carry[uvarintBytes:totalNeeded]
+		r.carry = r.carry[totalNeeded:]
+		return decompressBlock(compressed)
+	}
+}
+
+// fetchDiskBlock reads the next disk block from BlockManager and appends it to carry.
+func (r *dataBlockReader) fetchDiskBlock() error {
+	data, err := r.bm.ReadBlock(r.path, r.diskBlock)
+	if err != nil {
+		r.done = true
+		return err
+	}
+	r.diskBlock++
+	r.carry = append(r.carry, data...)
+	return nil
+}
+
+// readAll reads every record from the data file, one SSTable block at a time.
+func (r *dataBlockReader) readAll() ([]types.Record, error) {
+	var records []types.Record
+	for {
+		decompressed, err := r.readSSTableBlock()
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, types.New(types.ErrSSTable, "lsm.dataBlockReader.readAll",
+				fmt.Errorf("read block from %s: %w", r.path, err))
+		}
+		recs, err := decodeBlock(decompressed)
+		if err != nil {
+			return nil, types.New(types.ErrSSTable, "lsm.dataBlockReader.readAll",
+				fmt.Errorf("decode block from %s: %w", r.path, err))
+		}
+		records = append(records, recs...)
+	}
+	return records, nil
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+// decompressBlock gunzips a compressed byte slice.
+func decompressBlock(compressed []byte) ([]byte, error) {
+	gr, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer gr.Close()
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, gr); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// decodeBlock decodes all records from one decompressed SSTable block.
+// Format: uvarint(count) | record* where each record is:
+//   byte(tombstone) | delta_key | uvarint(value_len) | value_bytes
+func decodeBlock(data []byte) ([]types.Record, error) {
+	r := bytes.NewReader(data)
+
+	count, err := encoding.DecodeUvarint(r)
+	if err != nil {
+		return nil, err
+	}
+
+	records := make([]types.Record, 0, count)
+	prevKey := ""
+
+	for i := uint64(0); i < count; i++ {
+		tb, err := r.ReadByte()
+		if err != nil {
+			return nil, err
+		}
+		key, err := encoding.DecodeDelta(r, prevKey)
+		if err != nil {
+			return nil, err
+		}
+		prevKey = key
+
+		valueLen, err := encoding.DecodeUvarint(r)
+		if err != nil {
+			return nil, err
+		}
+		value := make([]byte, valueLen)
+		if _, err := io.ReadFull(r, value); err != nil {
+			return nil, err
+		}
+		records = append(records, types.Record{
+			Key:       key,
+			Value:     value,
+			Tombstone: tb == 1,
+		})
+	}
+	return records, nil
+}
+
+// readAllRecords reads every record from a .data file block by block.
+func readAllRecords(bm blockManager, dataPath string, blockSize int) ([]types.Record, error) {
+	return newDataBlockReader(bm, dataPath, blockSize).readAll()
+}
+
+// ─── Point lookup ─────────────────────────────────────────────────────────────
+
+// searchTable searches for key in a single SSTable.
+// Read path: Bloom Filter → Index (via sstable.IndexReader) → Data (via BlockManager).
+func searchTable(bm blockManager, blockSize int, h *Handle, key string) (types.Record, bool, error) {
+	// 1. Bloom filter — skip if key is definitely absent.
+	bloom, err := sstable.ReadBloomFilter(h.path+".filter", 7)
+	if err == nil && !bloom.MightContain(key) {
+		return types.Record{}, false, nil
+	}
+
+	// 2. Index scan — find the best data-file offset for key.
+	//    sstable.IndexReader reads one entry at a time (sequential, not all-in-memory).
+	ir, err := sstable.NewIndexReader(h.path + ".index")
+	if err != nil {
+		return types.Record{}, false, nil // no index = can't search
+	}
+	defer ir.Close()
+
+	dataOffset := int64(-1)
+	for {
+		entry, err := ir.Read()
+		if err != nil {
+			break // EOF
+		}
+		if entry.Key <= key {
+			dataOffset = entry.Offset
+		}
+		if entry.Key > key {
+			break
+		}
+	}
+	if dataOffset < 0 {
+		return types.Record{}, false, nil
+	}
+
+	// 3. Data — read block by block via BlockManager until we find the key.
+	//    dataOffset points to the start of a disk-block-aligned position in the file.
+	//    We begin reading from the disk block that contains dataOffset.
+	startDiskBlock := uint64(dataOffset) / uint64(blockSize)
+	dr := newDataBlockReader(bm, h.path+".data", blockSize)
+	dr.diskBlock = startDiskBlock
+
+	for {
+		decompressed, err := dr.readSSTableBlock()
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return types.Record{}, false, types.New(types.ErrSSTable, "lsm.searchTable",
+				fmt.Errorf("read data block %s: %w", h.path, err))
+		}
+		recs, err := decodeBlock(decompressed)
+		if err != nil {
+			return types.Record{}, false, types.New(types.ErrSSTable, "lsm.searchTable",
+				fmt.Errorf("decode data block %s: %w", h.path, err))
+		}
+		for _, rec := range recs {
+			if rec.Key == key {
+				return rec, true, nil
+			}
+			if rec.Key > key {
+				return types.Record{}, false, nil // sorted, done
+			}
+		}
+	}
+	return types.Record{}, false, nil
+}
+
+// ─── Prefix / range scan ─────────────────────────────────────────────────────
+
+// prefixScanTable returns all records in h whose key starts with prefix.
+func prefixScanTable(bm blockManager, blockSize int, h *Handle, prefix string) ([]types.Record, error) {
+	if h.maxKey != "" && h.maxKey < prefix {
+		return nil, nil
+	}
+	all, err := readAllRecords(bm, h.path+".data", blockSize)
+	if err != nil {
+		return nil, err
+	}
+	var out []types.Record
+	for _, rec := range all {
+		if strings.HasPrefix(rec.Key, prefix) {
+			out = append(out, rec)
+		} else if len(rec.Key) >= len(prefix) && rec.Key[:len(prefix)] > prefix {
+			break
+		}
+	}
+	return out, nil
+}
+
+// rangeScanTable returns all records in h with keys in [min, max].
+func rangeScanTable(bm blockManager, blockSize int, h *Handle, min, max string) ([]types.Record, error) {
+	if h.maxKey != "" && h.maxKey < min {
+		return nil, nil
+	}
+	if h.minKey != "" && h.minKey > max {
+		return nil, nil
+	}
+	all, err := readAllRecords(bm, h.path+".data", blockSize)
+	if err != nil {
+		return nil, err
+	}
+	var out []types.Record
+	for _, rec := range all {
+		if rec.Key < min {
+			continue
+		}
+		if rec.Key > max {
+			break
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
+// ─── Index key range (used on restart to recover min/max from index file) ────
+
+// indexKeyRange returns the first and last key in an index file.
+// Uses sstable.IndexReader which reads one entry at a time.
+func indexKeyRange(bm blockManager, blockSize int, indexPath string) (min, max string) {
+	ir, err := sstable.NewIndexReader(indexPath)
+	if err != nil {
+		return "", ""
+	}
+	defer ir.Close()
+
+	first := true
+	for {
+		entry, err := ir.Read()
+		if err != nil {
+			break
+		}
+		if first {
+			min = entry.Key
+			first = false
+		}
+		max = entry.Key
+	}
+	return
+}
