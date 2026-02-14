@@ -2,6 +2,7 @@ package memtable
 
 import (
 	"KVengine-NASP/pkg/types"
+	"fmt"
 	"math/rand"
 	"time"
 )
@@ -12,29 +13,31 @@ const (
 )
 
 type skipNode struct {
-	key   string
-	value []byte
-	next  []*skipNode
+	record types.Record
+	next   []*skipNode
 }
 
 type SkipListMemTable struct {
-	head  *skipNode
-	level int
-	size  int
+	head        *skipNode
+	level       int
+	size        int
+	maxCapacity int
 }
 
 func init() {
 	rand.Seed(time.Now().UnixNano())
 }
 
-func NewSkipListMemTable() *SkipListMemTable {
+func NewSkipListMemTable(maxCapacity int) *SkipListMemTable {
 	head := &skipNode{
 		next: make([]*skipNode, maxLevel),
 	}
 
 	return &SkipListMemTable{
-		head:  head,
-		level: 1,
+		head:        head,
+		level:       1,
+		size:        0,
+		maxCapacity: maxCapacity,
 	}
 }
 
@@ -50,34 +53,47 @@ func (s *SkipListMemTable) Get(key string) (types.Record, bool) {
 	current := s.head
 
 	for i := s.level - 1; i >= 0; i-- {
-		for current.next[i] != nil && current.next[i].key < key {
+		for current.next[i] != nil && current.next[i].record.Key < key {
 			current = current.next[i]
 		}
 	}
 
 	current = current.next[0]
-	if current != nil && current.key == key {
-		return types.Record{Key: key, Value: current.value}, true
+	if current != nil && current.record.Key == key {
+		return current.record, true
 	}
 
 	return types.Record{}, false
 }
 
-func (s *SkipListMemTable) Put(key string, value []byte) {
+func (s *SkipListMemTable) Put(key string, value []byte, tombstone bool, ttl int64) error {
 	update := make([]*skipNode, maxLevel)
 	current := s.head
 
 	for i := s.level - 1; i >= 0; i-- {
-		for current.next[i] != nil && current.next[i].key < key {
+		for current.next[i] != nil && current.next[i].record.Key < key {
 			current = current.next[i]
 		}
 		update[i] = current
 	}
 
 	current = current.next[0]
-	if current != nil && current.key == key {
-		current.value = value
-		return
+
+	// If key exists, update it
+	if current != nil && current.record.Key == key {
+		current.record = types.Record{
+			Key:       key,
+			Value:     value,
+			Tombstone: tombstone,
+			Timestamp: time.Now().UnixNano(),
+			TTL:       ttl,
+		}
+		return nil
+	}
+
+	// Check if we're at capacity before adding new entry
+	if s.size >= s.maxCapacity {
+		return fmt.Errorf("memtable is full (capacity: %d)", s.maxCapacity)
 	}
 
 	lvl := randomLevel()
@@ -89,9 +105,14 @@ func (s *SkipListMemTable) Put(key string, value []byte) {
 	}
 
 	newNode := &skipNode{
-		key:   key,
-		value: value,
-		next:  make([]*skipNode, lvl),
+		record: types.Record{
+			Key:       key,
+			Value:     value,
+			Tombstone: tombstone,
+			Timestamp: time.Now().UnixNano(),
+			TTL:       ttl,
+		},
+		next: make([]*skipNode, lvl),
 	}
 
 	for i := 0; i < lvl; i++ {
@@ -100,49 +121,32 @@ func (s *SkipListMemTable) Put(key string, value []byte) {
 	}
 
 	s.size++
+	return nil
 }
 
-func (s *SkipListMemTable) Delete(key string) {
-	update := make([]*skipNode, maxLevel)
-	current := s.head
-
-	for i := s.level - 1; i >= 0; i-- {
-		for current.next[i] != nil && current.next[i].key < key {
-			current = current.next[i]
-		}
-		update[i] = current
-	}
-
-	current = current.next[0]
-	if current == nil || current.key != key {
-		return
-	}
-
-	for i := 0; i < s.level; i++ {
-		if update[i].next[i] != current {
-			break
-		}
-		update[i].next[i] = current.next[i]
-	}
-
-	for s.level > 1 && s.head.next[s.level-1] == nil {
-		s.level--
-	}
-
-	s.size--
+func (s *SkipListMemTable) Size() int {
+	return s.size
 }
 
-func (s *SkipListMemTable) All() []types.Record {
+func (s *SkipListMemTable) IsFull() bool {
+	return s.size >= s.maxCapacity
+}
+
+func (s *SkipListMemTable) Flush() ([]types.Record, error) {
 	var records []types.Record
 	current := s.head.next[0]
 
 	for current != nil {
-		records = append(records, types.Record{
-			Key:   current.key,
-			Value: current.value,
-		})
+		records = append(records, current.record)
 		current = current.next[0]
 	}
 
-	return records
+	// Clear the memtable after flush
+	s.head = &skipNode{
+		next: make([]*skipNode, maxLevel),
+	}
+	s.level = 1
+	s.size = 0
+
+	return records, nil
 }
