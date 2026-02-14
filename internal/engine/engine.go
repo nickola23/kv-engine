@@ -5,6 +5,7 @@ import (
 	"KVengine-NASP/internal/block"
 	"KVengine-NASP/internal/cache"
 	"KVengine-NASP/internal/config"
+	"KVengine-NASP/internal/rate"
 	"KVengine-NASP/pkg/types"
 	"fmt"
 	"time"
@@ -95,13 +96,13 @@ func (e *KVEngine) initialize() error {
 	// TODO: Initialize LSM Tree
 	// e.lsmTree = lsm.NewTree(e.config.LSM, e.sstableReader)
 
-	// TODO: Initialize RateLimiter (if enabled)
-	// if e.config.RateLimit.Enabled {
-	//     e.rateLimiter = rate.NewTokenBucket(
-	//         e.config.RateLimit.Tokens,
-	//         time.Duration(e.config.RateLimit.RefillIntervalMs) * time.Millisecond,
-	//     )
-	// }
+	// Initialize RateLimiter (if enabled)
+	if e.config.RateLimit.Enabled {
+		e.rateLimiter = rate.NewTokenBucket(
+			e.config.RateLimit.Tokens,
+			time.Duration(e.config.RateLimit.RefillIntervalMs)*time.Millisecond,
+		)
+	}
 
 	// TODO: Initialize Snapshot Manager (if enabled)
 	// if e.config.Snapshots.Enabled {
@@ -692,4 +693,24 @@ func (e *KVEngine) GetBlockManager() *block.FileBlockManager {
 // GetCache returns the cache (useful for testing or debugging)
 func (e *KVEngine) GetCache() Cache {
 	return e.cache
+}
+
+// GetRateLimiter returns the rate limiter (useful for testing or debugging)
+func (e *KVEngine) GetRateLimiter() RateLimiter {
+	return e.rateLimiter
+}
+
+// SetRateLimiter sets a new rate limiter (useful for runtime configuration changes)
+func (e *KVEngine) SetRateLimiter(limiter RateLimiter) {
+	e.rateLimiter = limiter
+}
+
+// DisableRateLimit disables rate limiting
+func (e *KVEngine) DisableRateLimit() {
+	e.rateLimiter = nil
+}
+
+// EnableRateLimit enables rate limiting with specified parameters
+func (e *KVEngine) EnableRateLimit(tokens int, refillInterval time.Duration) {
+	e.rateLimiter = rate.NewTokenBucket(tokens, refillInterval)
 }
