@@ -5,6 +5,7 @@ import (
 	"KVengine-NASP/internal/block"
 	"KVengine-NASP/internal/cache"
 	"KVengine-NASP/internal/config"
+	"KVengine-NASP/internal/probabilistic"
 	"KVengine-NASP/internal/rate"
 	"KVengine-NASP/pkg/types"
 	"fmt"
@@ -103,6 +104,12 @@ func (e *KVEngine) initialize() error {
 			time.Duration(e.config.RateLimit.RefillIntervalMs)*time.Millisecond,
 		)
 	}
+
+	// Initialize ProbabilisticStore
+	// Hash seed can be derived from configuration or use a default
+	// For consistency across restarts, we use a fixed seed
+	hashSeed := uint64(12345) // TODO: Make this configurable
+	e.probabilisticStore = probabilistic.NewProbabilisticStore(hashSeed)
 
 	// TODO: Initialize Snapshot Manager (if enabled)
 	// if e.config.Snapshots.Enabled {
@@ -713,4 +720,196 @@ func (e *KVEngine) DisableRateLimit() {
 // EnableRateLimit enables rate limiting with specified parameters
 func (e *KVEngine) EnableRateLimit(tokens int, refillInterval time.Duration) {
 	e.rateLimiter = rate.NewTokenBucket(tokens, refillInterval)
+}
+
+// GetProbabilisticStore returns the probabilistic store for creating and querying
+func (e *KVEngine) GetProbabilisticStore() ProbabilisticStore {
+	return e.probabilisticStore
+}
+
+// CreateProbabilisticStructure creates a new probabilistic structure
+// Supported types (via params["type"]):
+//   1 - Bloom Filter (requires: expected, false_positive)
+//   2 - Count-Min Sketch (requires: epsilon, delta)
+//   3 - HyperLogLog (requires: p - precision 4-16)
+//   4 - SimHash (optional: bits - default 64)
+func (e *KVEngine) CreateProbabilisticStructure(name string, params map[string]int) error {
+	if e.closed {
+		return types.New(types.ErrInternal, "CreateProbStructure", fmt.Errorf("engine is closed"))
+	}
+
+	if e.probabilisticStore == nil {
+		return types.New(types.ErrInternal, "CreateProbStructure", fmt.Errorf("probabilistic store not initialized"))
+	}
+
+	// Build the CREATE operation using the store
+	opBytes, err := e.probabilisticStore.Create(name, params)
+	if err != nil {
+		return err
+	}
+
+	// Store the operation with prob: prefix
+	key := fmt.Sprintf("prob:%s", name)
+	return e.Put(key, opBytes)
+}
+
+// AddToProbabilisticStructure adds data to a probabilistic structure
+func (e *KVEngine) AddToProbabilisticStructure(name string, data []byte) error {
+	if e.closed {
+		return types.New(types.ErrInternal, "AddToProbStructure", fmt.Errorf("engine is closed"))
+	}
+
+	if e.probabilisticStore == nil {
+		return types.New(types.ErrInternal, "AddToProbStructure", fmt.Errorf("probabilistic store not initialized"))
+	}
+
+	key := fmt.Sprintf("prob:%s", name)
+
+	// Get all existing records to determine structure type
+	records, err := e.getAllRecordsForKey(key)
+	if err != nil {
+		return types.New(types.ErrKeyNotFound, "AddToProbStructure", fmt.Errorf("structure %s not found: %w", name, err))
+	}
+
+	if len(records) == 0 {
+		return types.New(types.ErrKeyNotFound, "AddToProbStructure", fmt.Errorf("structure %s not found", name))
+	}
+
+	// Extract structure type from first record
+	st, err := e.extractStructureType(records[0].Value)
+	if err != nil {
+		return types.New(types.ErrCorruptedData, "AddToProbStructure", err)
+	}
+
+	// Build ADD operation
+	addOp := e.probabilisticStore.Add(st, data)
+
+	// Store the ADD operation
+	return e.Put(key, addOp)
+}
+
+// QueryProbabilisticStructure queries a probabilistic structure
+// Return value meaning depends on structure type:
+//   - Bloom Filter: 1 if might contain, 0 if definitely doesn't
+//   - Count-Min Sketch: estimated frequency
+//   - HyperLogLog: estimated cardinality
+//   - SimHash: Hamming distance
+func (e *KVEngine) QueryProbabilisticStructure(name string, data []byte) (uint64, error) {
+	if e.closed {
+		return 0, types.New(types.ErrInternal, "QueryProbStructure", fmt.Errorf("engine is closed"))
+	}
+
+	if e.probabilisticStore == nil {
+		return 0, types.New(types.ErrInternal, "QueryProbStructure", fmt.Errorf("probabilistic store not initialized"))
+	}
+
+	key := fmt.Sprintf("prob:%s", name)
+
+	// Get ALL records for this structure
+	records, err := e.getAllRecordsForKey(key)
+	if err != nil {
+		return 0, types.New(types.ErrKeyNotFound, "QueryProbStructure", fmt.Errorf("structure %s not found: %w", name, err))
+	}
+
+	if len(records) == 0 {
+		return 0, types.New(types.ErrKeyNotFound, "QueryProbStructure", fmt.Errorf("structure %s not found", name))
+	}
+
+	// Use store's Query method which reconstructs and queries the structure
+	return e.probabilisticStore.Query(records, data)
+}
+
+// DeleteProbabilisticStructure deletes a probabilistic structure
+func (e *KVEngine) DeleteProbabilisticStructure(name string) error {
+	if e.closed {
+		return types.New(types.ErrInternal, "DeleteProbStructure", fmt.Errorf("engine is closed"))
+	}
+
+	if e.probabilisticStore == nil {
+		return types.New(types.ErrInternal, "DeleteProbStructure", fmt.Errorf("probabilistic store not initialized"))
+	}
+
+	key := fmt.Sprintf("prob:%s", name)
+
+	// Get existing records to determine structure type
+	records, err := e.getAllRecordsForKey(key)
+	if err != nil {
+		return types.New(types.ErrKeyNotFound, "DeleteProbStructure", fmt.Errorf("structure %s not found: %w", name, err))
+	}
+
+	if len(records) == 0 {
+		return types.New(types.ErrKeyNotFound, "DeleteProbStructure", fmt.Errorf("structure %s not found", name))
+	}
+
+	// Extract structure type
+	st, err := e.extractStructureType(records[0].Value)
+	if err != nil {
+		return types.New(types.ErrCorruptedData, "DeleteProbStructure", err)
+	}
+
+	// Build DELETE operation
+	deleteOp := e.probabilisticStore.Delete(st)
+
+	// Store the DELETE operation
+	return e.Put(key, deleteOp)
+}
+
+// Helper methods for probabilistic structures
+
+// getAllRecordsForKey retrieves all records for a given key from all storage levels
+// Records are returned in chronological order (oldest first) for proper reconstruction
+func (e *KVEngine) getAllRecordsForKey(key string) ([]types.Record, error) {
+	var allRecords []types.Record
+
+	// Collect from LSM tree first (oldest data)
+	if e.lsmTree != nil {
+		lsmRecords, err := e.lsmTree.PrefixScan(key)
+		if err == nil {
+			allRecords = append(allRecords, lsmRecords...)
+		}
+	}
+
+	// Collect from immutable memtables (newer data)
+	for i := 0; i < len(e.immutableMemtables); i++ {
+		if record, found := e.immutableMemtables[i].Get(key); found {
+			allRecords = append(allRecords, record)
+		}
+	}
+
+	// Collect from active memtable (newest data)
+	if e.activeMemtable != nil {
+		if record, found := e.activeMemtable.Get(key); found {
+			allRecords = append(allRecords, record)
+		}
+	}
+
+	if len(allRecords) == 0 {
+		return nil, types.New(types.ErrKeyNotFound, "getAllRecordsForKey", nil)
+	}
+
+	// Sort by timestamp to ensure chronological order (oldest first)
+	e.sortRecordsByTimestamp(allRecords)
+
+	return allRecords, nil
+}
+
+// sortRecordsByTimestamp sorts records by timestamp in ascending order (oldest first)
+func (e *KVEngine) sortRecordsByTimestamp(records []types.Record) {
+	// Simple bubble sort - good enough for small number of operations per structure
+	n := len(records)
+	for i := 0; i < n-1; i++ {
+		for j := 0; j < n-i-1; j++ {
+			if records[j].Timestamp > records[j+1].Timestamp {
+				records[j], records[j+1] = records[j+1], records[j]
+			}
+		}
+	}
+}
+
+// extractStructureType extracts the structure type from a wrapped operation
+func (e *KVEngine) extractStructureType(data []byte) (uint8, error) {
+	if len(data) < 10 {
+		return 0, types.New(types.ErrCorruptedData, "extractStructureType", fmt.Errorf("invalid data length"))
+	}
+	return data[0], nil
 }

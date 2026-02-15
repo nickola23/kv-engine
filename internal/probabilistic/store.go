@@ -107,13 +107,13 @@ func (p *ProbabilisticStore) Create(name string, params map[string]int) ([]byte,
 }
 
 // Build ADD operation.
-func (p *ProbabilisticStore) Add(st StructureType, payload []byte) []byte {
-	return wrapOp(st, 1, payload)
+func (p *ProbabilisticStore) Add(st uint8, payload []byte) []byte {
+	return wrapOp(StructureType(st), 1, payload)
 }
 
 // Build DELETE operation.
-func (p *ProbabilisticStore) Delete(st StructureType) []byte {
-	return wrapOp(st, 3, nil)
+func (p *ProbabilisticStore) Delete(st uint8) []byte {
+	return wrapOp(StructureType(st), 3, nil)
 }
 
 // Query from ordered records.
