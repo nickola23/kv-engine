@@ -8,6 +8,7 @@ import (
 	"KVengine-NASP/internal/memtable"
 	"KVengine-NASP/internal/probabilistic"
 	"KVengine-NASP/internal/rate"
+	"KVengine-NASP/internal/wal"
 	"KVengine-NASP/pkg/types"
 	"fmt"
 	"time"
@@ -16,7 +17,7 @@ import (
 // KVEngine is the main storage engine implementation
 type KVEngine struct {
 	// Core components
-	wal       WAL
+	wal       *wal.WAL
 	memtable  Memtable
 	lsmTree   LSMTree
 	cache     Cache
@@ -85,8 +86,16 @@ func (e *KVEngine) initialize() error {
 		e.cache = cache.NewLRUCache(e.config.Cache.MaxEntries)
 	}
 
-	// TODO: Initialize WAL
-	// e.wal = wal.New(e.config.Paths.WALDir, e.config.WAL, e.blockMgr)
+	// Initialize WAL
+	blockSize := e.config.WAL.SegmentBlockSize * 1024 / e.config.WAL.SegmentMaxRecords
+	e.wal, err = wal.NewWAL(
+		e.config.Paths.WALDir,
+		blockSize,
+		e.config.WAL.SegmentMaxRecords,
+	)
+	if err != nil {
+		return types.New(types.ErrWAL, "initialize", fmt.Errorf("failed to create WAL: %w", err))
+	}
 
 	// Initialize Memtable
 	e.activeMemtable = memtable.New(e.config.Memtable)
@@ -132,17 +141,29 @@ func (e *KVEngine) initialize() error {
 
 // replayWAL replays the write-ahead log to restore memtable state
 func (e *KVEngine) replayWAL() error {
-	// TODO: Implement WAL replay
-	// records, err := e.wal.Replay()
-	// if err != nil {
-	//     return types.New(types.ErrWAL, "replayWAL", err)
-	// }
-	//
-	// for _, record := range records {
-	//     if err := e.activeMemtable.Put(record.Key, record.Value, record.Tombstone, record.TTL); err != nil {
-	//         return types.New(types.ErrMemtable, "replayWAL", fmt.Errorf("failed to replay record %s: %w", record.Key, err))
-	//     }
-	// }
+	// Replay all records from WAL
+	records, err := e.wal.Replay()
+	if err != nil {
+		return types.New(types.ErrWAL, "replayWAL", err)
+	}
+
+	// Restore each record into the active memtable
+	for _, walRecord := range records {
+		// Convert WAL record to engine record format
+		// WAL record has: Key, Value, Timestamp, CRC
+		// Engine needs: Key, Value, Tombstone, Timestamp, TTL
+		
+		// Determine if this is a tombstone (value is nil or empty)
+		tombstone := len(walRecord.Value) == 0
+		
+		// WAL doesn't store TTL, so we use 0 (no expiration) during replay
+		// If TTL support is needed during replay, it would need to be encoded in WAL
+		ttl := int64(0)
+		
+		if err := e.activeMemtable.Put(walRecord.Key, walRecord.Value, tombstone, ttl); err != nil {
+			return types.New(types.ErrMemtable, "replayWAL", fmt.Errorf("failed to replay record %s: %w", walRecord.Key, err))
+		}
+	}
 
 	return nil
 }
@@ -163,17 +184,10 @@ func (e *KVEngine) PutWithTTL(key string, value []byte, ttl int64) error {
 		return types.New(types.ErrRateLimited, "Put", fmt.Errorf("rate limit exceeded"))
 	}
 
-	// Create record
-	record := types.Record{
-		Key:       key,
-		Value:     value,
-		Tombstone: false,
-		Timestamp: time.Now().UnixNano(),
-		TTL:       ttl,
-	}
-
 	// WRITE PATH Step 1: Append to WAL
-	if err := e.wal.Append(record); err != nil {
+	// Create WAL record (WAL doesn't support TTL/Tombstone, stores only Key/Value)
+	walRecord := wal.NewRecord(key, value)
+	if err := e.wal.Append(walRecord); err != nil {
 		return types.New(types.ErrWAL, "Put", fmt.Errorf("WAL append failed: %w", err))
 	}
 
@@ -319,16 +333,9 @@ func (e *KVEngine) Delete(key string) error {
 		return types.New(types.ErrRateLimited, "Delete", fmt.Errorf("rate limit exceeded"))
 	}
 
-	// Create tombstone record
-	record := types.Record{
-		Key:       key,
-		Value:     nil,
-		Tombstone: true,
-		Timestamp: time.Now().UnixNano(),
-	}
-
-	// Append to WAL
-	if err := e.wal.Append(record); err != nil {
+	// Append tombstone to WAL (empty value indicates deletion)
+	walRecord := wal.NewRecord(key, nil)
+	if err := e.wal.Append(walRecord); err != nil {
 		return types.New(types.ErrWAL, "Delete", fmt.Errorf("WAL append failed: %w", err))
 	}
 
@@ -367,7 +374,7 @@ func (e *KVEngine) performFlush() error {
 	// Handle multi-memtable logic
 	if e.config.Memtable.TableCount > 1 {
 		// Move current active to immutable list
-		// The active memtable is already flushed (empty), but we keep reference
+		// Note: The active memtable is already flushed (empty), but we keep reference
 		// in case there are concurrent reads during flush
 		e.immutableMemtables = append(e.immutableMemtables, e.activeMemtable)
 
@@ -394,11 +401,20 @@ func (e *KVEngine) performFlush() error {
 	}
 
 	// Truncate WAL after successful flush
-	// TODO: Get LSN from last flushed record when WAL is implemented
-	// lastLSN := records[len(records)-1].LSN
-	// if err := e.wal.Truncate(lastLSN); err != nil {
-	//     return types.New(types.ErrWAL, "performFlush", fmt.Errorf("WAL truncate failed: %w", err))
-	// }
+	// Get the MaxLSN from active segment (all records up to this point are now in SSTable)
+	if len(e.wal.Segments) > 0 {
+		activeSeg := e.wal.ActiveSeg
+		if activeSeg != nil && activeSeg.MaxLSN > 0 {
+			// Mark the segment as persisted before truncating
+			activeSeg.Persisted = true
+			
+			// Truncate all segments up to current LSN
+			if err := e.wal.Truncate(activeSeg.MaxLSN); err != nil {
+				// Log warning but don't fail flush - WAL will be cleaned up eventually
+				fmt.Printf("WAL truncate warning: %v\n", err)
+			}
+		}
+	}
 
 	// For single memtable mode, we already flushed above
 	// For multi-memtable mode, immutable tables are cleaned up above
@@ -511,7 +527,9 @@ func (e *KVEngine) BatchWrite(entries []types.Record) error {
 
 	// Write all to WAL first (atomic batch)
 	for _, record := range entries {
-		if err := e.wal.Append(record); err != nil {
+		// Convert types.Record to wal.Record
+		walRecord := wal.NewRecord(record.Key, record.Value)
+		if err := e.wal.Append(walRecord); err != nil {
 			return types.New(types.ErrWAL, "BatchWrite", fmt.Errorf("batch WAL append failed: %w", err))
 		}
 	}
@@ -669,12 +687,15 @@ func (e *KVEngine) Close() error {
 		e.cache.Clear()
 	}
 
-	// TODO: Close WAL
-	// if closer, ok := e.wal.(io.Closer); ok {
-	//     if err := closer.Close(); err != nil {
-	//         return types.New(types.ErrWAL, "Close", err)
-	//     }
-	// }
+	// Close WAL segments
+	if e.wal != nil {
+		for _, seg := range e.wal.Segments {
+			if err := seg.Close(); err != nil {
+				// Log error but continue closing other segments
+				fmt.Printf("WAL segment close warning: %v\n", err)
+			}
+		}
+	}
 
 	return nil
 }
@@ -961,4 +982,49 @@ func (e *KVEngine) GetActiveMemtable() Memtable {
 // GetImmutableMemtables returns immutable memtables (for testing/debugging)
 func (e *KVEngine) GetImmutableMemtables() []Memtable {
 	return e.immutableMemtables
+}
+
+// GetWAL returns the WAL instance (for testing/debugging)
+func (e *KVEngine) GetWAL() *wal.WAL {
+	return e.wal
+}
+
+// GetWALStats returns statistics about the WAL
+type WALStats struct {
+	SegmentCount    int
+	ActiveSegmentID int
+	TotalBlocks     int
+	MaxLSN          uint64
+}
+
+func (e *KVEngine) GetWALStats() WALStats {
+	stats := WALStats{
+		SegmentCount: len(e.wal.Segments),
+	}
+
+	if e.wal.ActiveSeg != nil {
+		stats.ActiveSegmentID = e.wal.ActiveSeg.ID
+		stats.MaxLSN = e.wal.ActiveSeg.MaxLSN
+	}
+
+	for _, seg := range e.wal.Segments {
+		stats.TotalBlocks += seg.CurBlocks
+	}
+
+	return stats
+}
+
+// SyncWAL forces WAL to flush to disk
+func (e *KVEngine) SyncWAL() error {
+	if e.wal == nil {
+		return types.New(types.ErrInternal, "SyncWAL", fmt.Errorf("WAL not initialized"))
+	}
+
+	if e.wal.ActiveSeg != nil {
+		if err := e.wal.ActiveSeg.Sync(); err != nil {
+			return types.New(types.ErrWAL, "SyncWAL", err)
+		}
+	}
+
+	return nil
 }
