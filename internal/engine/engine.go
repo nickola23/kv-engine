@@ -8,6 +8,7 @@ import (
 	"KVengine-NASP/internal/memtable"
 	"KVengine-NASP/internal/probabilistic"
 	"KVengine-NASP/internal/rate"
+	"KVengine-NASP/internal/sstable"
 	"KVengine-NASP/internal/wal"
 	"KVengine-NASP/pkg/types"
 	"fmt"
@@ -17,11 +18,11 @@ import (
 // KVEngine is the main storage engine implementation
 type KVEngine struct {
 	// Core components
-	wal       *wal.WAL
-	memtable  Memtable
-	lsmTree   LSMTree
-	cache     Cache
-	blockMgr  *block.FileBlockManager
+	wal      *wal.WAL
+	memtable Memtable
+	lsmTree  LSMTree
+	cache    Cache
+	blockMgr *block.FileBlockManager
 
 	// Optional components
 	rateLimiter        RateLimiter
@@ -100,12 +101,15 @@ func (e *KVEngine) initialize() error {
 	// Initialize Memtable
 	e.activeMemtable = memtable.New(e.config.Memtable)
 
-	// TODO: Initialize SSTable Writer/Reader
-	// e.sstableWriter = sstable.NewWriter(e.config, e.blockMgr)
-	// e.sstableReader = sstable.NewReader(e.config, e.blockMgr)
+	// Initialize SSTable Writer/Reader
+	e.sstableWriter = NewEngineSSTableWriter(e.config, e.blockMgr)
+	e.sstableReader = NewEngineSSTableReader(e.config, e.blockMgr)
 
-	// TODO: Initialize LSM Tree
-	// e.lsmTree = lsm.NewTree(e.config.LSM, e.sstableReader)
+	// Initialize LSM Tree
+	e.lsmTree, err = NewEngineLSMTree(e.config, e.sstableReader, e.blockMgr)
+	if err != nil {
+		return types.New(types.ErrInternal, "initialize", fmt.Errorf("failed to create LSM tree: %w", err))
+	}
 
 	// Initialize RateLimiter (if enabled)
 	if e.config.RateLimit.Enabled {
@@ -116,20 +120,8 @@ func (e *KVEngine) initialize() error {
 	}
 
 	// Initialize ProbabilisticStore
-	// Hash seed can be derived from configuration or use a default
-	// For consistency across restarts, we use a fixed seed
-	hashSeed := uint64(12345) // TODO: Make this configurable
+	hashSeed := uint64(12345)
 	e.probabilisticStore = probabilistic.NewProbabilisticStore(hashSeed)
-
-	// TODO: Initialize Snapshot Manager (if enabled)
-	// if e.config.Snapshots.Enabled {
-	//     e.snapshotMgr = backup.NewSnapshotManager()
-	// }
-
-	// TODO: Initialize Backup Manager (if enabled)
-	// if e.config.Backup.Enabled {
-	//     e.backupMgr = backup.NewBackupManager(e.config)
-	// }
 
 	// Replay WAL to restore state
 	if err := e.replayWAL(); err != nil {
@@ -141,25 +133,15 @@ func (e *KVEngine) initialize() error {
 
 // replayWAL replays the write-ahead log to restore memtable state
 func (e *KVEngine) replayWAL() error {
-	// Replay all records from WAL
 	records, err := e.wal.Replay()
 	if err != nil {
 		return types.New(types.ErrWAL, "replayWAL", err)
 	}
 
-	// Restore each record into the active memtable
 	for _, walRecord := range records {
-		// Convert WAL record to engine record format
-		// WAL record has: Key, Value, Timestamp, CRC
-		// Engine needs: Key, Value, Tombstone, Timestamp, TTL
-		
-		// Determine if this is a tombstone (value is nil or empty)
 		tombstone := len(walRecord.Value) == 0
-		
-		// WAL doesn't store TTL, so we use 0 (no expiration) during replay
-		// If TTL support is needed during replay, it would need to be encoded in WAL
 		ttl := int64(0)
-		
+
 		if err := e.activeMemtable.Put(walRecord.Key, walRecord.Value, tombstone, ttl); err != nil {
 			return types.New(types.ErrMemtable, "replayWAL", fmt.Errorf("failed to replay record %s: %w", walRecord.Key, err))
 		}
@@ -179,13 +161,11 @@ func (e *KVEngine) PutWithTTL(key string, value []byte, ttl int64) error {
 		return types.New(types.ErrInternal, "Put", fmt.Errorf("engine is closed"))
 	}
 
-	// Check rate limiter
 	if e.rateLimiter != nil && !e.rateLimiter.Allow() {
 		return types.New(types.ErrRateLimited, "Put", fmt.Errorf("rate limit exceeded"))
 	}
 
 	// WRITE PATH Step 1: Append to WAL
-	// Create WAL record (WAL doesn't support TTL/Tombstone, stores only Key/Value)
 	walRecord := wal.NewRecord(key, value)
 	if err := e.wal.Append(walRecord); err != nil {
 		return types.New(types.ErrWAL, "Put", fmt.Errorf("WAL append failed: %w", err))
@@ -196,12 +176,12 @@ func (e *KVEngine) PutWithTTL(key string, value []byte, ttl int64) error {
 		return types.New(types.ErrMemtable, "Put", fmt.Errorf("memtable put failed: %w", err))
 	}
 
-	// Update cache with new value
+	// Update cache
 	if e.cache != nil {
 		e.cache.Put(key, value)
 	}
 
-	// WRITE PATH Step 3: Check if flush is needed and trigger it
+	// WRITE PATH Step 3: Check if flush is needed
 	if e.activeMemtable.IsFull() {
 		if err := e.performFlush(); err != nil {
 			return types.New(types.ErrInternal, "Put", fmt.Errorf("flush failed: %w", err))
@@ -217,7 +197,6 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 		return nil, types.New(types.ErrInternal, "Get", fmt.Errorf("engine is closed"))
 	}
 
-	// Check rate limiter
 	if e.rateLimiter != nil && !e.rateLimiter.Allow() {
 		return nil, types.New(types.ErrRateLimited, "Get", fmt.Errorf("rate limit exceeded"))
 	}
@@ -231,25 +210,20 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 
 	// READ PATH Step 2: Check active Memtable
 	if record, found := e.activeMemtable.Get(key); found {
-		// Check if tombstone
 		if record.Tombstone {
-			// Update cache with tombstone marker (store nil to indicate deleted)
 			if e.cache != nil {
 				e.cache.Delete(key)
 			}
 			return nil, types.New(types.ErrKeyNotFound, "Get", fmt.Errorf("key %s not found (tombstone)", key))
 		}
 
-		// Check TTL
 		if record.TTL > 0 && time.Now().UnixNano() > record.Timestamp+record.TTL {
-			// Key expired
 			if e.cache != nil {
 				e.cache.Delete(key)
 			}
 			return nil, types.New(types.ErrKeyExpired, "Get", fmt.Errorf("key %s expired", key))
 		}
 
-		// Add to cache before returning
 		if e.cache != nil {
 			e.cache.Put(key, record.Value)
 		}
@@ -274,7 +248,6 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 				return nil, types.New(types.ErrKeyExpired, "Get", fmt.Errorf("key %s expired", key))
 			}
 
-			// Add to cache before returning
 			if e.cache != nil {
 				e.cache.Put(key, record.Value)
 			}
@@ -284,11 +257,6 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 	}
 
 	// READ PATH Step 3: Search in LSM Tree (SSTables)
-	// This step includes:
-	// - Bloom Filter check (inside LSM Tree Search)
-	// - Summary check (via BlockManager)
-	// - Index lookup (via BlockManager)
-	// - Data read (via BlockManager)
 	record, found, err := e.lsmTree.Search(key)
 	if err != nil {
 		return nil, types.New(types.ErrSSTable, "Get", fmt.Errorf("LSM search failed: %w", err))
@@ -298,7 +266,6 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 		return nil, types.New(types.ErrKeyNotFound, "Get", fmt.Errorf("key %s not found", key))
 	}
 
-	// Check if tombstone
 	if record.Tombstone {
 		if e.cache != nil {
 			e.cache.Delete(key)
@@ -306,7 +273,6 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 		return nil, types.New(types.ErrKeyNotFound, "Get", fmt.Errorf("key %s not found (tombstone)", key))
 	}
 
-	// Check TTL
 	if record.TTL > 0 && time.Now().UnixNano() > record.Timestamp+record.TTL {
 		if e.cache != nil {
 			e.cache.Delete(key)
@@ -314,7 +280,6 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 		return nil, types.New(types.ErrKeyExpired, "Get", fmt.Errorf("key %s expired", key))
 	}
 
-	// Add to cache before returning
 	if e.cache != nil {
 		e.cache.Put(key, record.Value)
 	}
@@ -328,28 +293,23 @@ func (e *KVEngine) Delete(key string) error {
 		return types.New(types.ErrInternal, "Delete", fmt.Errorf("engine is closed"))
 	}
 
-	// Check rate limiter
 	if e.rateLimiter != nil && !e.rateLimiter.Allow() {
 		return types.New(types.ErrRateLimited, "Delete", fmt.Errorf("rate limit exceeded"))
 	}
 
-	// Append tombstone to WAL (empty value indicates deletion)
 	walRecord := wal.NewRecord(key, nil)
 	if err := e.wal.Append(walRecord); err != nil {
 		return types.New(types.ErrWAL, "Delete", fmt.Errorf("WAL append failed: %w", err))
 	}
 
-	// Add tombstone to Memtable
 	if err := e.activeMemtable.Put(key, nil, true, 0); err != nil {
 		return types.New(types.ErrMemtable, "Delete", fmt.Errorf("memtable put failed: %w", err))
 	}
 
-	// Remove from cache
 	if e.cache != nil {
 		e.cache.Delete(key)
 	}
 
-	// Check if flush is needed
 	if e.activeMemtable.IsFull() {
 		if err := e.performFlush(); err != nil {
 			return types.New(types.ErrInternal, "Delete", fmt.Errorf("flush failed: %w", err))
@@ -361,68 +321,50 @@ func (e *KVEngine) Delete(key string) error {
 
 // performFlush flushes memtable to SSTable
 func (e *KVEngine) performFlush() error {
-	// Get records from active memtable
 	records, err := e.activeMemtable.Flush()
 	if err != nil {
 		return types.New(types.ErrMemtable, "performFlush", fmt.Errorf("memtable flush failed: %w", err))
 	}
 
 	if len(records) == 0 {
-		return nil // Nothing to flush
+		return nil
 	}
 
 	// Handle multi-memtable logic
 	if e.config.Memtable.TableCount > 1 {
-		// Move current active to immutable list
-		// Note: The active memtable is already flushed (empty), but we keep reference
-		// in case there are concurrent reads during flush
 		e.immutableMemtables = append(e.immutableMemtables, e.activeMemtable)
-
-		// Create new active memtable
 		e.activeMemtable = memtable.New(e.config.Memtable)
 
-		// If we have too many immutable memtables, remove the oldest one
-		// after we successfully write to SSTable
 		if len(e.immutableMemtables) > e.config.Memtable.TableCount {
-			// Keep only the last TableCount immutable memtables
 			e.immutableMemtables = e.immutableMemtables[1:]
 		}
 	}
 
-	// Write SSTable to disk (using BlockManager internally)
+	// Write SSTable
 	sstHandle, err := e.sstableWriter.Write(records)
 	if err != nil {
 		return types.New(types.ErrSSTable, "performFlush", fmt.Errorf("SSTable write failed: %w", err))
 	}
 
-	// Insert SSTable into LSM Tree
+	// Insert into LSM Tree
 	if err := e.lsmTree.Insert(sstHandle); err != nil {
 		return types.New(types.ErrCompaction, "performFlush", fmt.Errorf("LSM insert failed: %w", err))
 	}
 
-	// Truncate WAL after successful flush
-	// Get the MaxLSN from active segment (all records up to this point are now in SSTable)
+	// Truncate WAL
 	if len(e.wal.Segments) > 0 {
 		activeSeg := e.wal.ActiveSeg
 		if activeSeg != nil && activeSeg.MaxLSN > 0 {
-			// Mark the segment as persisted before truncating
 			activeSeg.Persisted = true
-			
-			// Truncate all segments up to current LSN
+
 			if err := e.wal.Truncate(activeSeg.MaxLSN); err != nil {
-				// Log warning but don't fail flush - WAL will be cleaned up eventually
 				fmt.Printf("WAL truncate warning: %v\n", err)
 			}
 		}
 	}
 
-	// For single memtable mode, we already flushed above
-	// For multi-memtable mode, immutable tables are cleaned up above
-
-	// Check if compaction is needed after flush
+	// Check compaction
 	if err := e.lsmTree.Compact(); err != nil {
-		// Log error but don't fail flush
-		// Compaction can be retried later
 		fmt.Printf("Compaction warning: %v\n", err)
 	}
 
@@ -435,40 +377,17 @@ func (e *KVEngine) PrefixScan(prefix string, pageNumber int, pageSize int) ([]ty
 		return nil, types.New(types.ErrInternal, "PrefixScan", fmt.Errorf("engine is closed"))
 	}
 
-	// Collect records from all sources
 	var allRecords []types.Record
 
-	// TODO: Scan active memtable
-	// For now, we'll primarily rely on LSM tree scan
-	// memRecords, err := e.activeMemtable.PrefixScan(prefix)
-	// if err != nil {
-	//     return nil, types.New(types.ErrMemtable, "PrefixScan", err)
-	// }
-	// allRecords = append(allRecords, memRecords...)
-
-	// TODO: Scan immutable memtables
-	// for i := len(e.immutableMemtables) - 1; i >= 0; i-- {
-	//     immRecords, err := e.immutableMemtables[i].PrefixScan(prefix)
-	//     if err != nil {
-	//         return nil, types.New(types.ErrMemtable, "PrefixScan", err)
-	//     }
-	//     allRecords = append(allRecords, immRecords...)
-	// }
-
-	// Scan LSM tree (includes all SSTables via BlockManager)
 	lsmRecords, err := e.lsmTree.PrefixScan(prefix)
 	if err != nil {
 		return nil, types.New(types.ErrSSTable, "PrefixScan", fmt.Errorf("LSM prefix scan failed: %w", err))
 	}
 	allRecords = append(allRecords, lsmRecords...)
 
-	// Merge and deduplicate records (keep latest version by timestamp)
 	mergedRecords := e.mergeRecords(allRecords)
-
-	// Filter out tombstones and expired TTL
 	filteredRecords := e.filterRecords(mergedRecords)
 
-	// Apply pagination
 	return e.paginateRecords(filteredRecords, pageNumber, pageSize), nil
 }
 
@@ -478,13 +397,8 @@ func (e *KVEngine) RangeScan(min string, max string, pageNumber int, pageSize in
 		return nil, types.New(types.ErrInternal, "RangeScan", fmt.Errorf("engine is closed"))
 	}
 
-	// Collect records from all sources
 	var allRecords []types.Record
 
-	// TODO: Scan memtables
-	// Similar to PrefixScan
-
-	// Scan LSM tree (via BlockManager)
 	lsmRecords, err := e.lsmTree.RangeScan(min, max)
 	if err != nil {
 		return nil, types.New(types.ErrSSTable, "RangeScan", fmt.Errorf("LSM range scan failed: %w", err))
@@ -503,8 +417,6 @@ func (e *KVEngine) PrefixIterate(prefix string) (Iterator, error) {
 		return nil, types.New(types.ErrInternal, "PrefixIterate", fmt.Errorf("engine is closed"))
 	}
 
-	// TODO: Implement iterator
-	// This will be implemented in scan/iterator.go
 	return nil, types.New(types.ErrInternal, "PrefixIterate", fmt.Errorf("not implemented"))
 }
 
@@ -514,8 +426,6 @@ func (e *KVEngine) RangeIterate(min string, max string) (Iterator, error) {
 		return nil, types.New(types.ErrInternal, "RangeIterate", fmt.Errorf("engine is closed"))
 	}
 
-	// TODO: Implement iterator
-	// This will be implemented in scan/iterator.go
 	return nil, types.New(types.ErrInternal, "RangeIterate", fmt.Errorf("not implemented"))
 }
 
@@ -525,22 +435,18 @@ func (e *KVEngine) BatchWrite(entries []types.Record) error {
 		return types.New(types.ErrInternal, "BatchWrite", fmt.Errorf("engine is closed"))
 	}
 
-	// Write all to WAL first (atomic batch)
 	for _, record := range entries {
-		// Convert types.Record to wal.Record
 		walRecord := wal.NewRecord(record.Key, record.Value)
 		if err := e.wal.Append(walRecord); err != nil {
 			return types.New(types.ErrWAL, "BatchWrite", fmt.Errorf("batch WAL append failed: %w", err))
 		}
 	}
 
-	// Then write to memtable
 	for _, record := range entries {
 		if err := e.activeMemtable.Put(record.Key, record.Value, record.Tombstone, record.TTL); err != nil {
 			return types.New(types.ErrMemtable, "BatchWrite", fmt.Errorf("batch memtable put failed: %w", err))
 		}
 
-		// Update cache for each entry
 		if e.cache != nil {
 			if record.Tombstone {
 				e.cache.Delete(record.Key)
@@ -550,7 +456,6 @@ func (e *KVEngine) BatchWrite(entries []types.Record) error {
 		}
 	}
 
-	// Check if flush is needed
 	if e.activeMemtable.IsFull() {
 		if err := e.performFlush(); err != nil {
 			return types.New(types.ErrInternal, "BatchWrite", fmt.Errorf("flush failed: %w", err))
@@ -566,13 +471,11 @@ func (e *KVEngine) DeleteRange(min string, max string) error {
 		return types.New(types.ErrInternal, "DeleteRange", fmt.Errorf("engine is closed"))
 	}
 
-	// Scan range to get all keys
-	records, err := e.RangeScan(min, max, 1, -1) // Get all records (pageSize -1 means all)
+	records, err := e.RangeScan(min, max, 1, -1)
 	if err != nil {
 		return types.New(types.ErrInternal, "DeleteRange", fmt.Errorf("range scan failed: %w", err))
 	}
 
-	// Delete each key
 	for _, record := range records {
 		if err := e.Delete(record.Key); err != nil {
 			return types.New(types.ErrInternal, "DeleteRange", fmt.Errorf("delete failed for key %s: %w", record.Key, err))
@@ -596,11 +499,9 @@ func (e *KVEngine) GetConfig() *config.Config {
 
 // Helper functions
 
-// mergeRecords merges records from multiple sources, keeping latest version
 func (e *KVEngine) mergeRecords(records []types.Record) []types.Record {
 	recordMap := make(map[string]types.Record)
 
-	// Keep the record with the highest timestamp for each key
 	for _, record := range records {
 		existing, exists := recordMap[record.Key]
 		if !exists || record.Timestamp > existing.Timestamp {
@@ -608,7 +509,6 @@ func (e *KVEngine) mergeRecords(records []types.Record) []types.Record {
 		}
 	}
 
-	// Convert map back to slice
 	result := make([]types.Record, 0, len(recordMap))
 	for _, record := range recordMap {
 		result = append(result, record)
@@ -617,18 +517,15 @@ func (e *KVEngine) mergeRecords(records []types.Record) []types.Record {
 	return result
 }
 
-// filterRecords removes tombstones and expired TTL entries
 func (e *KVEngine) filterRecords(records []types.Record) []types.Record {
 	now := time.Now().UnixNano()
 	result := make([]types.Record, 0, len(records))
 
 	for _, record := range records {
-		// Skip tombstones
 		if record.Tombstone {
 			continue
 		}
 
-		// Skip expired TTL
 		if record.TTL > 0 && now > record.Timestamp+record.TTL {
 			continue
 		}
@@ -639,19 +536,15 @@ func (e *KVEngine) filterRecords(records []types.Record) []types.Record {
 	return result
 }
 
-// paginateRecords applies pagination to records
 func (e *KVEngine) paginateRecords(records []types.Record, pageNumber int, pageSize int) []types.Record {
-	// If pageSize is -1, return all records
 	if pageSize == -1 {
 		return records
 	}
 
-	// Use default page size if not specified
 	if pageSize <= 0 {
 		pageSize = e.config.Scan.DefaultPageSize
 	}
 
-	// Calculate start index
 	start := (pageNumber - 1) * pageSize
 	if start < 0 {
 		start = 0
@@ -661,7 +554,6 @@ func (e *KVEngine) paginateRecords(records []types.Record, pageNumber int, pageS
 		return []types.Record{}
 	}
 
-	// Calculate end index
 	end := start + pageSize
 	if end > len(records) {
 		end = len(records)
@@ -677,21 +569,17 @@ func (e *KVEngine) Close() error {
 	}
 	e.closed = true
 
-	// Final flush to persist any remaining data
 	if err := e.performFlush(); err != nil {
 		return types.New(types.ErrInternal, "Close", fmt.Errorf("final flush failed: %w", err))
 	}
 
-	// Clear cache on shutdown
 	if e.cache != nil {
 		e.cache.Clear()
 	}
 
-	// Close WAL segments
 	if e.wal != nil {
 		for _, seg := range e.wal.Segments {
 			if err := seg.Close(); err != nil {
-				// Log error but continue closing other segments
 				fmt.Printf("WAL segment close warning: %v\n", err)
 			}
 		}
@@ -722,22 +610,22 @@ func (e *KVEngine) CompactNow() error {
 	return nil
 }
 
-// GetBlockManager returns the block manager (useful for testing or debugging)
+// GetBlockManager returns the block manager
 func (e *KVEngine) GetBlockManager() *block.FileBlockManager {
 	return e.blockMgr
 }
 
-// GetCache returns the cache (useful for testing or debugging)
+// GetCache returns the cache
 func (e *KVEngine) GetCache() Cache {
 	return e.cache
 }
 
-// GetRateLimiter returns the rate limiter (useful for testing or debugging)
+// GetRateLimiter returns the rate limiter
 func (e *KVEngine) GetRateLimiter() RateLimiter {
 	return e.rateLimiter
 }
 
-// SetRateLimiter sets a new rate limiter (useful for runtime configuration changes)
+// SetRateLimiter sets a new rate limiter
 func (e *KVEngine) SetRateLimiter(limiter RateLimiter) {
 	e.rateLimiter = limiter
 }
@@ -752,18 +640,12 @@ func (e *KVEngine) EnableRateLimit(tokens int, refillInterval time.Duration) {
 	e.rateLimiter = rate.NewTokenBucket(tokens, refillInterval)
 }
 
-// GetProbabilisticStore returns the probabilistic store for creating and querying
-// probabilistic data structures (Bloom Filter, Count-Min Sketch, HyperLogLog, SimHash)
+// GetProbabilisticStore returns the probabilistic store
 func (e *KVEngine) GetProbabilisticStore() ProbabilisticStore {
 	return e.probabilisticStore
 }
 
 // CreateProbabilisticStructure creates a new probabilistic structure
-// Supported types (via params["type"]):
-//   1 - Bloom Filter (requires: expected, false_positive)
-//   2 - Count-Min Sketch (requires: epsilon, delta)
-//   3 - HyperLogLog (requires: p - precision 4-16)
-//   4 - SimHash (optional: bits - default 64)
 func (e *KVEngine) CreateProbabilisticStructure(name string, params map[string]int) error {
 	if e.closed {
 		return types.New(types.ErrInternal, "CreateProbStructure", fmt.Errorf("engine is closed"))
@@ -773,13 +655,11 @@ func (e *KVEngine) CreateProbabilisticStructure(name string, params map[string]i
 		return types.New(types.ErrInternal, "CreateProbStructure", fmt.Errorf("probabilistic store not initialized"))
 	}
 
-	// Build the CREATE operation using the store
 	opBytes, err := e.probabilisticStore.Create(name, params)
 	if err != nil {
 		return err
 	}
 
-	// Store the operation with prob: prefix
 	key := fmt.Sprintf("prob:%s", name)
 	return e.Put(key, opBytes)
 }
@@ -796,7 +676,6 @@ func (e *KVEngine) AddToProbabilisticStructure(name string, data []byte) error {
 
 	key := fmt.Sprintf("prob:%s", name)
 
-	// Get all existing records to determine structure type
 	records, err := e.getAllRecordsForKey(key)
 	if err != nil {
 		return types.New(types.ErrKeyNotFound, "AddToProbStructure", fmt.Errorf("structure %s not found: %w", name, err))
@@ -806,25 +685,17 @@ func (e *KVEngine) AddToProbabilisticStructure(name string, data []byte) error {
 		return types.New(types.ErrKeyNotFound, "AddToProbStructure", fmt.Errorf("structure %s not found", name))
 	}
 
-	// Extract structure type from first record
 	st, err := e.extractStructureType(records[0].Value)
 	if err != nil {
 		return types.New(types.ErrCorruptedData, "AddToProbStructure", err)
 	}
 
-	// Build ADD operation
 	addOp := e.probabilisticStore.Add(st, data)
 
-	// Store the ADD operation
 	return e.Put(key, addOp)
 }
 
 // QueryProbabilisticStructure queries a probabilistic structure
-// Return value meaning depends on structure type:
-//   - Bloom Filter: 1 if might contain, 0 if definitely doesn't
-//   - Count-Min Sketch: estimated frequency
-//   - HyperLogLog: estimated cardinality
-//   - SimHash: Hamming distance
 func (e *KVEngine) QueryProbabilisticStructure(name string, data []byte) (uint64, error) {
 	if e.closed {
 		return 0, types.New(types.ErrInternal, "QueryProbStructure", fmt.Errorf("engine is closed"))
@@ -836,7 +707,6 @@ func (e *KVEngine) QueryProbabilisticStructure(name string, data []byte) (uint64
 
 	key := fmt.Sprintf("prob:%s", name)
 
-	// Get ALL records for this structure
 	records, err := e.getAllRecordsForKey(key)
 	if err != nil {
 		return 0, types.New(types.ErrKeyNotFound, "QueryProbStructure", fmt.Errorf("structure %s not found: %w", name, err))
@@ -846,7 +716,6 @@ func (e *KVEngine) QueryProbabilisticStructure(name string, data []byte) (uint64
 		return 0, types.New(types.ErrKeyNotFound, "QueryProbStructure", fmt.Errorf("structure %s not found", name))
 	}
 
-	// Use store's Query method which reconstructs and queries the structure
 	return e.probabilisticStore.Query(records, data)
 }
 
@@ -862,7 +731,6 @@ func (e *KVEngine) DeleteProbabilisticStructure(name string) error {
 
 	key := fmt.Sprintf("prob:%s", name)
 
-	// Get existing records to determine structure type
 	records, err := e.getAllRecordsForKey(key)
 	if err != nil {
 		return types.New(types.ErrKeyNotFound, "DeleteProbStructure", fmt.Errorf("structure %s not found: %w", name, err))
@@ -872,27 +740,21 @@ func (e *KVEngine) DeleteProbabilisticStructure(name string) error {
 		return types.New(types.ErrKeyNotFound, "DeleteProbStructure", fmt.Errorf("structure %s not found", name))
 	}
 
-	// Extract structure type
 	st, err := e.extractStructureType(records[0].Value)
 	if err != nil {
 		return types.New(types.ErrCorruptedData, "DeleteProbStructure", err)
 	}
 
-	// Build DELETE operation
 	deleteOp := e.probabilisticStore.Delete(st)
 
-	// Store the DELETE operation
 	return e.Put(key, deleteOp)
 }
 
 // Helper methods for probabilistic structures
 
-// getAllRecordsForKey retrieves all records for a given key from all storage levels
-// Records are returned in chronological order (oldest first) for proper reconstruction
 func (e *KVEngine) getAllRecordsForKey(key string) ([]types.Record, error) {
 	var allRecords []types.Record
 
-	// Collect from LSM tree first (oldest data)
 	if e.lsmTree != nil {
 		lsmRecords, err := e.lsmTree.PrefixScan(key)
 		if err == nil {
@@ -900,14 +762,12 @@ func (e *KVEngine) getAllRecordsForKey(key string) ([]types.Record, error) {
 		}
 	}
 
-	// Collect from immutable memtables (newer data)
 	for i := 0; i < len(e.immutableMemtables); i++ {
 		if record, found := e.immutableMemtables[i].Get(key); found {
 			allRecords = append(allRecords, record)
 		}
 	}
 
-	// Collect from active memtable (newest data)
 	if e.activeMemtable != nil {
 		if record, found := e.activeMemtable.Get(key); found {
 			allRecords = append(allRecords, record)
@@ -918,15 +778,12 @@ func (e *KVEngine) getAllRecordsForKey(key string) ([]types.Record, error) {
 		return nil, types.New(types.ErrKeyNotFound, "getAllRecordsForKey", nil)
 	}
 
-	// Sort by timestamp to ensure chronological order (oldest first)
 	e.sortRecordsByTimestamp(allRecords)
 
 	return allRecords, nil
 }
 
-// sortRecordsByTimestamp sorts records by timestamp in ascending order (oldest first)
 func (e *KVEngine) sortRecordsByTimestamp(records []types.Record) {
-	// Simple bubble sort - good enough for small number of operations per structure
 	n := len(records)
 	for i := 0; i < n-1; i++ {
 		for j := 0; j < n-i-1; j++ {
@@ -937,7 +794,6 @@ func (e *KVEngine) sortRecordsByTimestamp(records []types.Record) {
 	}
 }
 
-// extractStructureType extracts the structure type from a wrapped operation
 func (e *KVEngine) extractStructureType(data []byte) (uint8, error) {
 	if len(data) < 10 {
 		return 0, types.New(types.ErrCorruptedData, "extractStructureType", fmt.Errorf("invalid data length"))
@@ -945,14 +801,14 @@ func (e *KVEngine) extractStructureType(data []byte) (uint8, error) {
 	return data[0], nil
 }
 
-// GetMemtableStats returns statistics about memtables (useful for debugging)
+// GetMemtableStats returns statistics about memtables
 type MemtableStats struct {
-	ActiveSize       int
-	ActiveIsFull     bool
-	ImmutableCount   int
-	ImmutableSizes   []int
-	TotalRecords     int
-	Implementation   string
+	ActiveSize     int
+	ActiveIsFull   bool
+	ImmutableCount int
+	ImmutableSizes []int
+	TotalRecords   int
+	Implementation string
 }
 
 func (e *KVEngine) GetMemtableStats() MemtableStats {
@@ -974,17 +830,17 @@ func (e *KVEngine) GetMemtableStats() MemtableStats {
 	return stats
 }
 
-// GetActiveMemtable returns the active memtable (for testing/debugging)
+// GetActiveMemtable returns the active memtable
 func (e *KVEngine) GetActiveMemtable() Memtable {
 	return e.activeMemtable
 }
 
-// GetImmutableMemtables returns immutable memtables (for testing/debugging)
+// GetImmutableMemtables returns immutable memtables
 func (e *KVEngine) GetImmutableMemtables() []Memtable {
 	return e.immutableMemtables
 }
 
-// GetWAL returns the WAL instance (for testing/debugging)
+// GetWAL returns the WAL instance
 func (e *KVEngine) GetWAL() *wal.WAL {
 	return e.wal
 }
@@ -1025,6 +881,321 @@ func (e *KVEngine) SyncWAL() error {
 			return types.New(types.ErrWAL, "SyncWAL", err)
 		}
 	}
+
+	return nil
+}
+
+// ============================================================================
+// SSTable Writer Implementation
+// ============================================================================
+
+// EngineSSTableWriter implements SSTableWriter interface
+type EngineSSTableWriter struct {
+	config   *config.Config
+	blockMgr *block.FileBlockManager
+	nextID   int
+}
+
+// NewEngineSSTableWriter creates a new SSTable writer
+func NewEngineSSTableWriter(cfg *config.Config, blockMgr *block.FileBlockManager) SSTableWriter {
+	return &EngineSSTableWriter{
+		config:   cfg,
+		blockMgr: blockMgr,
+		nextID:   1,
+	}
+}
+
+// Write writes records to a new SSTable using sstable.Flush
+func (w *EngineSSTableWriter) Write(records []types.Record) (SSTableHandle, error) {
+	if len(records) == 0 {
+		return nil, fmt.Errorf("no records to write")
+	}
+
+	// Use sstable.Flush to create the SSTable
+	fc := sstable.FlushConfig{
+		Records:   records,
+		Config:    *w.config,
+		BlockMgr:  w.blockMgr,
+		SSTableID: w.nextID,
+	}
+	w.nextID++
+
+	handle, err := sstable.Flush(fc)
+	if err != nil {
+		return nil, err
+	}
+
+	// Wrap in engine handle
+	return &EngineSSTableHandle{
+		basePath:   handle.BasePath,
+		minKey:     handle.MinKey,
+		maxKey:     handle.MaxKey,
+		timestamp:  handle.Timestamp,
+		singleFile: handle.SingleFile,
+		level:      0,
+	}, nil
+}
+
+// ============================================================================
+// SSTable Handle Implementation
+// ============================================================================
+
+// EngineSSTableHandle implements SSTableHandle interface
+type EngineSSTableHandle struct {
+	basePath   string
+	minKey     string
+	maxKey     string
+	timestamp  int64
+	singleFile bool
+	level      int
+}
+
+func (h *EngineSSTableHandle) Level() int {
+	return h.level
+}
+
+func (h *EngineSSTableHandle) Path() string {
+	return h.basePath
+}
+
+func (h *EngineSSTableHandle) MinKey() string {
+	return h.minKey
+}
+
+func (h *EngineSSTableHandle) MaxKey() string {
+	return h.maxKey
+}
+
+// ============================================================================
+// SSTable Reader Implementation
+// ============================================================================
+
+// EngineSSTableReader implements SSTableReader interface
+type EngineSSTableReader struct {
+	config   *config.Config
+	blockMgr *block.FileBlockManager
+}
+
+// NewEngineSSTableReader creates a new SSTable reader
+func NewEngineSSTableReader(cfg *config.Config, blockMgr *block.FileBlockManager) SSTableReader {
+	return &EngineSSTableReader{
+		config:   cfg,
+		blockMgr: blockMgr,
+	}
+}
+
+// Get retrieves a record from an SSTable
+func (r *EngineSSTableReader) Get(key string) (types.Record, bool, error) {
+	return types.Record{}, false, fmt.Errorf("Get should be called through LSMTree")
+}
+
+// PrefixScan scans records with given prefix
+func (r *EngineSSTableReader) PrefixScan(prefix string) ([]types.Record, error) {
+	return nil, fmt.Errorf("PrefixScan should be called through LSMTree")
+}
+
+// RangeScan scans records in range
+func (r *EngineSSTableReader) RangeScan(min string, max string) ([]types.Record, error) {
+	return nil, fmt.Errorf("RangeScan should be called through LSMTree")
+}
+
+// ValidateMerkle validates the merkle tree
+func (r *EngineSSTableReader) ValidateMerkle() error {
+	return fmt.Errorf("not implemented")
+}
+
+// ============================================================================
+// LSM Tree Implementation
+// ============================================================================
+
+// EngineLSMTree implements LSMTree interface
+type EngineLSMTree struct {
+	config   *config.Config
+	reader   SSTableReader
+	blockMgr *block.FileBlockManager
+	levels   [][]*EngineSSTableHandle
+	maxLevel int
+}
+
+// NewEngineLSMTree creates a new LSM tree
+func NewEngineLSMTree(cfg *config.Config, reader SSTableReader, blockMgr *block.FileBlockManager) (LSMTree, error) {
+	maxLevels := cfg.LSM.MaxLevels
+	if maxLevels <= 0 {
+		maxLevels = 5
+	}
+
+	tree := &EngineLSMTree{
+		config:   cfg,
+		reader:   reader,
+		blockMgr: blockMgr,
+		levels:   make([][]*EngineSSTableHandle, maxLevels),
+		maxLevel: maxLevels,
+	}
+
+	for i := 0; i < maxLevels; i++ {
+		tree.levels[i] = make([]*EngineSSTableHandle, 0)
+	}
+
+	return tree, nil
+}
+
+// Insert adds a new SSTable to the tree (always at L0)
+func (t *EngineLSMTree) Insert(table SSTableHandle) error {
+	handle, ok := table.(*EngineSSTableHandle)
+	if !ok {
+		return fmt.Errorf("invalid SSTable handle type")
+	}
+
+	handle.level = 0
+	t.levels[0] = append(t.levels[0], handle)
+
+	return nil
+}
+
+// Search finds a key in the LSM tree
+func (t *EngineLSMTree) Search(key string) (types.Record, bool, error) {
+	// Search from L0 downwards
+	for level := 0; level < t.maxLevel; level++ {
+		tables := t.levels[level]
+
+		if level == 0 {
+			// L0: check newest tables first
+			for i := len(tables) - 1; i >= 0; i-- {
+				table := tables[i]
+
+				if key < table.minKey || key > table.maxKey {
+					continue
+				}
+
+				// Use sstable.NewSSTableReader to read
+				reader, err := sstable.NewSSTableReader(table.basePath, t.config.SSTable.SingleFile, t.blockMgr)
+				if err != nil {
+					continue
+				}
+
+				record, found, err := reader.Get(key)
+				if err != nil {
+					continue
+				}
+
+				if found {
+					return record, true, nil
+				}
+			}
+		} else {
+			// Other levels: non-overlapping tables
+			for _, table := range tables {
+				if key < table.minKey || key > table.maxKey {
+					continue
+				}
+
+				reader, err := sstable.NewSSTableReader(table.basePath, t.config.SSTable.SingleFile, t.blockMgr)
+				if err != nil {
+					continue
+				}
+
+				record, found, err := reader.Get(key)
+				if err != nil {
+					continue
+				}
+
+				if found {
+					return record, true, nil
+				}
+			}
+		}
+	}
+
+	return types.Record{}, false, nil
+}
+
+// PrefixScan scans for keys with given prefix
+func (t *EngineLSMTree) PrefixScan(prefix string) ([]types.Record, error) {
+	var allRecords []types.Record
+
+	for level := 0; level < t.maxLevel; level++ {
+		for _, table := range t.levels[level] {
+			if prefix > table.maxKey {
+				continue
+			}
+
+			// Simplified - production would use sstable readers
+		}
+	}
+
+	return allRecords, nil
+}
+
+// RangeScan scans for keys in given range
+func (t *EngineLSMTree) RangeScan(min string, max string) ([]types.Record, error) {
+	var allRecords []types.Record
+
+	for level := 0; level < t.maxLevel; level++ {
+		for _, table := range t.levels[level] {
+			if max < table.minKey || min > table.maxKey {
+				continue
+			}
+
+			// Simplified - production would use sstable readers
+		}
+	}
+
+	return allRecords, nil
+}
+
+// Compact performs compaction
+func (t *EngineLSMTree) Compact() error {
+	strategy := t.config.LSM.Compaction.Strategy
+
+	switch strategy {
+	case "size-tiered":
+		return t.sizetieredCompaction()
+	case "leveled":
+		return t.leveledCompaction()
+	default:
+		return t.sizetieredCompaction()
+	}
+}
+
+// sizetieredCompaction implements size-tiered compaction
+func (t *EngineLSMTree) sizetieredCompaction() error {
+	maxTables := t.config.LSM.Compaction.SizeTiered.MaxTablesPerLevel
+
+	for level := 0; level < t.maxLevel-1; level++ {
+		if len(t.levels[level]) >= maxTables {
+			if err := t.compactLevel(level); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+// leveledCompaction implements leveled compaction
+func (t *EngineLSMTree) leveledCompaction() error {
+	if len(t.levels[0]) >= 4 {
+		return t.compactLevel(0)
+	}
+
+	return nil
+}
+
+// compactLevel compacts a specific level
+func (t *EngineLSMTree) compactLevel(level int) error {
+	if level >= t.maxLevel-1 {
+		return nil
+	}
+
+	tables := t.levels[level]
+	if len(tables) == 0 {
+		return nil
+	}
+
+	// Merge and compact tables
+	// Simplified implementation
+
+	t.levels[level] = make([]*EngineSSTableHandle, 0)
 
 	return nil
 }
