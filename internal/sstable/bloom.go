@@ -1,6 +1,7 @@
 package sstable
 
 import (
+	"KVengine-NASP/internal/block"
 	"encoding/binary"
 	"hash/fnv"
 	"os"
@@ -66,6 +67,27 @@ func (b *BloomFilter) WriteToFile(path string) error {
 	return err
 }
 
+func (b *BloomFilter) WriteToFileViaBlockManager(path string, blockMgr *block.FileBlockManager) error {
+	// Write bitset in blocks
+	blockSize := int(blockMgr.BlockSize())
+	blockID := block.BlockID(0)
+
+	for offset := 0; offset < len(b.bitset); offset += blockSize {
+		end := offset + blockSize
+		if end > len(b.bitset) {
+			end = len(b.bitset)
+		}
+
+		chunk := b.bitset[offset:end]
+		if err := blockMgr.WriteBlock(path, blockID, chunk); err != nil {
+			return err
+		}
+		blockID++
+	}
+
+	return nil
+}
+
 func ReadBloomFilter(path string, k int) (*BloomFilter, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -73,6 +95,33 @@ func ReadBloomFilter(path string, k int) (*BloomFilter, error) {
 	}
 	return &BloomFilter{
 		bitset: data,
+		k:      k,
+	}, nil
+}
+
+func ReadBloomFilterViaBlockManager(path string, k int, size int, blockMgr *block.FileBlockManager) (*BloomFilter, error) {
+	bitset := make([]byte, 0, size)
+	blockID := block.BlockID(0)
+
+	// Read all blocks
+	for len(bitset) < size {
+		blockData, err := blockMgr.ReadBlock(path, blockID)
+		if err != nil {
+			break
+		}
+
+		// Append only what we need
+		remaining := size - len(bitset)
+		if len(blockData) > remaining {
+			blockData = blockData[:remaining]
+		}
+
+		bitset = append(bitset, blockData...)
+		blockID++
+	}
+
+	return &BloomFilter{
+		bitset: bitset,
 		k:      k,
 	}, nil
 }

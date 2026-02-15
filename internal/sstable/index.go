@@ -1,8 +1,10 @@
 package sstable
 
 import (
-	"encoding/binary"
-	"os"
+	"KVengine-NASP/internal/block"
+	"KVengine-NASP/internal/sstable/encoding"
+	"bytes"
+	"fmt"
 )
 
 type IndexEntry struct {
@@ -11,52 +13,130 @@ type IndexEntry struct {
 }
 
 type IndexWriter struct {
-	file *os.File
+	path         string
+	blockMgr     *block.FileBlockManager
+	buffer       bytes.Buffer
+	currentBlock block.BlockID
 }
 
 type IndexReader struct {
-	file *os.File
+	path         string
+	blockMgr     *block.FileBlockManager
+	currentBlock block.BlockID
+	buffer       *bytes.Reader
 }
 
-func NewIndexWriter(path string) (*IndexWriter, error) {
-	f, err := os.Create(path)
-	if err != nil {
-		return nil, err
+func NewIndexWriter(path string, blockMgr *block.FileBlockManager) (*IndexWriter, error) {
+	if blockMgr == nil {
+		return nil, fmt.Errorf("block manager cannot be nil")
 	}
-	return &IndexWriter{file: f}, nil
+	return &IndexWriter{
+		path:     path,
+		blockMgr: blockMgr,
+	}, nil
 }
 
 func (w *IndexWriter) Write(key string, offset int64) error {
-	if err := writeString(w.file, key); err != nil {
+	// Write key length (varint)
+	if err := encoding.EncodeUvarint(&w.buffer, uint64(len(key))); err != nil {
 		return err
 	}
-	return binary.Write(w.file, binary.LittleEndian, offset)
+
+	// Write key
+	w.buffer.WriteString(key)
+
+	// Write offset (varint)
+	if err := encoding.EncodeUvarint(&w.buffer, uint64(offset)); err != nil {
+		return err
+	}
+
+	// Flush if buffer exceeds block size
+	blockSize := int(w.blockMgr.BlockSize())
+	if w.buffer.Len() >= blockSize {
+		if err := w.flushBlock(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (w *IndexWriter) flushBlock() error {
+	if w.buffer.Len() == 0 {
+		return nil
+	}
+
+	// Write block via Block Manager
+	if err := w.blockMgr.WriteBlock(w.path, w.currentBlock, w.buffer.Bytes()); err != nil {
+		return err
+	}
+
+	w.currentBlock++
+	w.buffer.Reset()
+	return nil
 }
 
 func (w *IndexWriter) Close() error {
-	return w.file.Close()
+	if w.buffer.Len() > 0 {
+		return w.flushBlock()
+	}
+	return nil
 }
 
-func NewIndexReader(path string) (*IndexReader, error) {
-	f, err := os.Open(path)
+func NewIndexReader(path string, blockMgr *block.FileBlockManager) (*IndexReader, error) {
+	if blockMgr == nil {
+		return nil, fmt.Errorf("block manager cannot be nil")
+	}
+
+	// Read first block
+	blockData, err := blockMgr.ReadBlock(path, 0)
 	if err != nil {
 		return nil, err
 	}
-	return &IndexReader{file: f}, nil
+
+	return &IndexReader{
+		path:     path,
+		blockMgr: blockMgr,
+		buffer:   bytes.NewReader(blockData),
+	}, nil
 }
 
 func (r *IndexReader) Read() (IndexEntry, error) {
-	key, err := readString(r.file)
+	// Check if we need to load next block
+	if r.buffer.Len() == 0 {
+		r.currentBlock++
+		blockData, err := r.blockMgr.ReadBlock(r.path, r.currentBlock)
+		if err != nil {
+			return IndexEntry{}, err
+		}
+		r.buffer = bytes.NewReader(blockData)
+	}
+
+	// Read key length
+	keyLen, err := encoding.DecodeUvarint(r.buffer)
 	if err != nil {
 		return IndexEntry{}, err
 	}
-	var offset int64
-	if err := binary.Read(r.file, binary.LittleEndian, &offset); err != nil {
+
+	// Read key
+	keyBytes := make([]byte, keyLen)
+	if _, err := r.buffer.Read(keyBytes); err != nil {
 		return IndexEntry{}, err
 	}
-	return IndexEntry{Key: key, Offset: offset}, nil
+
+	// Read offset
+	offset, err := encoding.DecodeUvarint(r.buffer)
+	if err != nil {
+		return IndexEntry{}, err
+	}
+
+	return IndexEntry{
+		Key:    string(keyBytes),
+		Offset: int64(offset),
+	}, nil
 }
 
 func (r *IndexReader) Close() error {
-	return r.file.Close()
+	// Nothing to close with Block Manager
+	return nil
 }

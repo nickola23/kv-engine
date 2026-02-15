@@ -1,25 +1,32 @@
 package memtable
 
-import "KVengine-NASP/pkg/types"
+import (
+	"KVengine-NASP/pkg/types"
+	"fmt"
+	"time"
+)
 
 const btreeOrder = 4
 
 type btreeNode struct {
 	leaf     bool
-	keys     []string
-	values   [][]byte
+	records  []types.Record
 	children []*btreeNode
 }
 
 type BTreeMemTable struct {
-	root *btreeNode
+	root        *btreeNode
+	size        int
+	maxCapacity int
 }
 
-func NewBTreeMemTable() *BTreeMemTable {
+func NewBTreeMemTable(maxCapacity int) *BTreeMemTable {
 	return &BTreeMemTable{
 		root: &btreeNode{
 			leaf: true,
 		},
+		size:        0,
+		maxCapacity: maxCapacity,
 	}
 }
 
@@ -29,12 +36,12 @@ func (b *BTreeMemTable) Get(key string) (types.Record, bool) {
 
 func (b *BTreeMemTable) search(node *btreeNode, key string) (types.Record, bool) {
 	i := 0
-	for i < len(node.keys) && key > node.keys[i] {
+	for i < len(node.records) && key > node.records[i].Key {
 		i++
 	}
 
-	if i < len(node.keys) && key == node.keys[i] {
-		return types.Record{Key: key, Value: node.values[i]}, true
+	if i < len(node.records) && key == node.records[i].Key {
+		return node.records[i], true
 	}
 
 	if node.leaf {
@@ -44,10 +51,22 @@ func (b *BTreeMemTable) search(node *btreeNode, key string) (types.Record, bool)
 	return b.search(node.children[i], key)
 }
 
-func (b *BTreeMemTable) Put(key string, value []byte) {
+func (b *BTreeMemTable) Put(key string, value []byte, tombstone bool, ttl int64) error {
+	// Check if key already exists (update case)
+	if _, found := b.Get(key); found {
+		// Update existing record
+		b.updateRecord(b.root, key, value, tombstone, ttl)
+		return nil
+	}
+
+	// Check capacity before adding new entry
+	if b.size >= b.maxCapacity {
+		return fmt.Errorf("memtable is full (capacity: %d)", b.maxCapacity)
+	}
+
 	root := b.root
 
-	if len(root.keys) == btreeOrder-1 {
+	if len(root.records) == btreeOrder-1 {
 		newRoot := &btreeNode{
 			leaf:     false,
 			children: []*btreeNode{root},
@@ -56,40 +75,69 @@ func (b *BTreeMemTable) Put(key string, value []byte) {
 		b.root = newRoot
 	}
 
-	b.insertNonFull(b.root, key, value)
+	record := types.Record{
+		Key:       key,
+		Value:     value,
+		Tombstone: tombstone,
+		Timestamp: time.Now().UnixNano(),
+		TTL:       ttl,
+	}
+
+	b.insertNonFull(b.root, record)
+	b.size++
+	return nil
 }
 
-func (b *BTreeMemTable) insertNonFull(node *btreeNode, key string, value []byte) {
-	i := len(node.keys) - 1
+func (b *BTreeMemTable) updateRecord(node *btreeNode, key string, value []byte, tombstone bool, ttl int64) {
+	i := 0
+	for i < len(node.records) && key > node.records[i].Key {
+		i++
+	}
 
-	if node.leaf {
-		node.keys = append(node.keys, "")
-		node.values = append(node.values, nil)
-
-		for i >= 0 && key < node.keys[i] {
-			node.keys[i+1] = node.keys[i]
-			node.values[i+1] = node.values[i]
-			i--
+	if i < len(node.records) && key == node.records[i].Key {
+		node.records[i] = types.Record{
+			Key:       key,
+			Value:     value,
+			Tombstone: tombstone,
+			Timestamp: time.Now().UnixNano(),
+			TTL:       ttl,
 		}
-
-		node.keys[i+1] = key
-		node.values[i+1] = value
 		return
 	}
 
-	for i >= 0 && key < node.keys[i] {
+	if !node.leaf {
+		b.updateRecord(node.children[i], key, value, tombstone, ttl)
+	}
+}
+
+func (b *BTreeMemTable) insertNonFull(node *btreeNode, record types.Record) {
+	i := len(node.records) - 1
+
+	if node.leaf {
+		node.records = append(node.records, types.Record{})
+
+		for i >= 0 && record.Key < node.records[i].Key {
+			node.records[i+1] = node.records[i]
+			i--
+		}
+
+		node.records[i+1] = record
+		return
+	}
+
+	for i >= 0 && record.Key < node.records[i].Key {
 		i--
 	}
 	i++
 
-	if len(node.children[i].keys) == btreeOrder-1 {
+	if len(node.children[i].records) == btreeOrder-1 {
 		b.splitChild(node, i)
-		if key > node.keys[i] {
+		if record.Key > node.records[i].Key {
 			i++
 		}
 	}
 
-	b.insertNonFull(node.children[i], key, value)
+	b.insertNonFull(node.children[i], record)
 }
 
 func (b *BTreeMemTable) splitChild(parent *btreeNode, index int) {
@@ -97,10 +145,8 @@ func (b *BTreeMemTable) splitChild(parent *btreeNode, index int) {
 	mid := (btreeOrder - 1) / 2
 
 	right := &btreeNode{
-		leaf:     full.leaf,
-		keys:     append([]string{}, full.keys[mid+1:]...),
-		values:   append([][]byte{}, full.values[mid+1:]...),
-		children: nil,
+		leaf:    full.leaf,
+		records: append([]types.Record{}, full.records[mid+1:]...),
 	}
 
 	if !full.leaf {
@@ -108,62 +154,47 @@ func (b *BTreeMemTable) splitChild(parent *btreeNode, index int) {
 		full.children = full.children[:mid+1]
 	}
 
-	parent.keys = append(parent.keys, "")
-	parent.values = append(parent.values, nil)
+	parent.records = append(parent.records, types.Record{})
 	parent.children = append(parent.children, nil)
 
-	copy(parent.keys[index+1:], parent.keys[index:])
-	copy(parent.values[index+1:], parent.values[index:])
+	copy(parent.records[index+1:], parent.records[index:])
 	copy(parent.children[index+2:], parent.children[index+1:])
 
-	parent.keys[index] = full.keys[mid]
-	parent.values[index] = full.values[mid]
+	parent.records[index] = full.records[mid]
 	parent.children[index+1] = right
 
-	full.keys = full.keys[:mid]
-	full.values = full.values[:mid]
+	full.records = full.records[:mid]
 }
 
-func (b *BTreeMemTable) Delete(key string) {
-	b.delete(b.root, key)
+func (b *BTreeMemTable) Size() int {
+	return b.size
 }
 
-func (b *BTreeMemTable) delete(node *btreeNode, key string) {
-	i := 0
-	for i < len(node.keys) && key > node.keys[i] {
-		i++
-	}
-
-	if i < len(node.keys) && node.keys[i] == key {
-		node.keys = append(node.keys[:i], node.keys[i+1:]...)
-		node.values = append(node.values[:i], node.values[i+1:]...)
-		return
-	}
-
-	if node.leaf {
-		return
-	}
-
-	b.delete(node.children[i], key)
+func (b *BTreeMemTable) IsFull() bool {
+	return b.size >= b.maxCapacity
 }
 
-func (b *BTreeMemTable) All() []types.Record {
+func (b *BTreeMemTable) Flush() ([]types.Record, error) {
 	var records []types.Record
 	b.inOrder(b.root, &records)
-	return records
+
+	// Clear the memtable after flush
+	b.root = &btreeNode{
+		leaf: true,
+	}
+	b.size = 0
+
+	return records, nil
 }
 
 func (b *BTreeMemTable) inOrder(node *btreeNode, records *[]types.Record) {
-	for i := 0; i < len(node.keys); i++ {
+	for i := 0; i < len(node.records); i++ {
 		if !node.leaf {
 			b.inOrder(node.children[i], records)
 		}
-		*records = append(*records, types.Record{
-			Key:   node.keys[i],
-			Value: node.values[i],
-		})
+		*records = append(*records, node.records[i])
 	}
 	if !node.leaf {
-		b.inOrder(node.children[len(node.keys)], records)
+		b.inOrder(node.children[len(node.records)], records)
 	}
 }
