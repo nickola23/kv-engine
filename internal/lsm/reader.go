@@ -337,7 +337,7 @@ func rangeScanTable(bm *block.FileBlockManager, blockSize int, h *Handle, min, m
 
 // indexKeyRange returns the first and last key in an index file.
 // Uses sstable.IndexReader which reads one entry at a time.
-func indexKeyRange(bm *block.FileBlockManager, blockSize int, indexPath string) (min, max string) {
+func indexKeyRange(bm *block.FileBlockManager, indexPath string) (min, max string) {
 	ir, err := sstable.NewIndexReader(indexPath, bm)
 	if err != nil {
 		return "", ""

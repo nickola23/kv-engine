@@ -145,3 +145,104 @@ func (p *ProbabilisticStore) Query(records []types.Record, data []byte) (uint64,
 
 	return 0, types.New(types.ErrInternal, "prob.query", fmt.Errorf("unknown structure type"))
 }
+
+// CompactionSnapshot is called during LSM compaction when multiple records
+// for the same probabilistic structure key are being merged.
+// It reconstructs the final state from all ops and returns a single SNAPSHOT
+// record that replaces them all, dropping the individual ADD ops.
+//
+// Input: all records for one key, sorted oldest→newest.
+// Output: slice with a single SNAPSHOT record (or empty if the structure was deleted).
+//
+// Layout reminder:
+//   record.Value = wrapOp format: structType(1B) | op(1B) | payloadLen(8B) | payload
+//   Reconstruct expects inner format:             op(1B) | payloadLen(8B) | payload
+func (p *ProbabilisticStore) CompactionSnapshot(records []types.Record) ([]types.Record, error) {
+	if len(records) == 0 {
+		return nil, nil
+	}
+
+	// Detect structure type from the first record's leading byte.
+	if len(records[0].Value) < 1 {
+		return nil, types.New(types.ErrCorruptedData, "prob.compactionSnapshot",
+			fmt.Errorf("record value too short"))
+	}
+	st := StructureType(records[0].Value[0])
+
+	// Strip the structType byte so each individual store's Reconstruct gets
+	// the inner encodeOp format it expects: op(1B) | payloadLen(8B) | payload.
+	inner := make([]types.Record, len(records))
+	for i, r := range records {
+		if len(r.Value) < 1 {
+			return nil, types.New(types.ErrCorruptedData, "prob.compactionSnapshot",
+				fmt.Errorf("record value too short at index %d", i))
+		}
+		inner[i] = types.Record{
+			Key:       r.Key,
+			Value:     r.Value[1:],
+			Timestamp: r.Timestamp,
+		}
+	}
+
+	newestTs := records[len(records)-1].Timestamp
+
+	var snapshotValue []byte
+
+	switch st {
+	case typeBloom:
+		bf, err := p.bloom.Reconstruct(inner)
+		if err != nil {
+			// Structure was deleted or never properly created — drop all records.
+			return nil, nil
+		}
+		// Re-wrap: structType(1B) + encodeOp(opSnap, serialized)
+		snapInner := p.bloom.SnapshotOp(bf.Serialize())
+		snapshotValue = append([]byte{byte(typeBloom)}, snapInner...)
+
+	case typeCMS:
+		cms, err := p.cms.Reconstruct(inner)
+		if err != nil {
+			return nil, nil
+		}
+		snapInner := p.cms.SnapshotOp(cms.Serialize())
+		snapshotValue = append([]byte{byte(typeCMS)}, snapInner...)
+
+	case typeHLL:
+		hll, err := p.hll.Reconstruct(inner)
+		if err != nil {
+			return nil, nil
+		}
+		snapInner := p.hll.SnapshotOp(hll.Serialize())
+		snapshotValue = append([]byte{byte(typeHLL)}, snapInner...)
+
+	case typeSimHash:
+		sh, err := p.simhash.Reconstruct(inner)
+		if err != nil {
+			return nil, nil
+		}
+		snapInner := p.simhash.SnapshotOp(sh.Serialize())
+		snapshotValue = append([]byte{byte(typeSimHash)}, snapInner...)
+
+	default:
+		return nil, types.New(types.ErrCorruptedData, "prob.compactionSnapshot",
+			fmt.Errorf("unknown structure type %d", st))
+	}
+
+	snap := types.Record{
+		Key:       records[0].Key,
+		Value:     snapshotValue,
+		Timestamp: newestTs,
+	}
+	return []types.Record{snap}, nil
+}
+
+// IsProbabilisticValue returns true if a record value is a wrapped probabilistic
+// operation (structType byte 1–4, minimum 10 bytes).
+// Exported so the LSM compaction layer can detect these records.
+func IsProbabilisticValue(value []byte) bool {
+	if len(value) < 10 {
+		return false
+	}
+	st := value[0]
+	return st >= 1 && st <= 4
+}
