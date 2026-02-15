@@ -12,7 +12,7 @@ KV Engine is a Log-Structured Merge (LSM) Tree based storage engine designed to 
 
 At a high level, the system separates concerns into distinct layers:
 
-1. **Durability Layer (WAL)** – Guarantees crash recovery and write durability using an append-only, segmented Write-Ahead Log. Every mutation (PUT, DELETE, batch operation) is first persisted to disk before being acknowledged.
+1. **Durability Layer (WAL)** – Guarantees crash recovery and write durability using an append-only, segmented Write-Ahead Log. Every mutation is first persisted to disk before being acknowledged.
 2. **In-Memory Layer (Memtable)** – Maintains recent writes in memory for fast access and ordered flushing.
 3. **Persistent Layer (SSTables organized as LSM Tree)** – Stores immutable, sorted disk structures optimized for sequential writes and efficient reads.
 4. **Caching Layer (Key Cache + Block Cache)** – Reduces disk access by caching hot records and frequently accessed disk blocks.
@@ -20,11 +20,11 @@ At a high level, the system separates concerns into distinct layers:
 
 ### 🔹 Storage Model
 
-Keys are strings, while values are arbitrary byte arrays. Internally, records may include metadata such as timestamps, tombstone markers (for logical deletion), and optional TTL information. Expired or deleted entries are resolved during reads and physically removed during compaction.
+Keys are strings, while values are arbitrary byte arrays. Internally, records may include metadata such as timestamps, tombstone markers, and optional TTL information. Expired or deleted entries are resolved during reads and physically removed during compaction.
 
 All disk-resident structures are immutable once written. Mutations create new data files instead of modifying existing ones. This immutability simplifies concurrency, recovery, and consistency guarantees.
 
-### 🔹 Write Flow (Durability and Consistency)
+### 🔹 Write Flow
 
 The write path follows a strict order:
 
@@ -355,7 +355,7 @@ Missing configuration values are assigned default values in code.
 1. Clone the repository:
 
 ```bash
-git clone https://github.com/your-username/kv-engine.git
+git clone https://github.com/nickola23/KVengine-NASP.git
 ```
 
 2. Run the application:
