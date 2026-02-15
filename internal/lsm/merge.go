@@ -1,22 +1,24 @@
 package lsm
 
 import (
+	"KVengine-NASP/internal/probabilistic"
 	"KVengine-NASP/pkg/types"
 	"KVengine-NASP/internal/block"
 	"sort"
 	"time"
 )
 
-// mergeTables reads all records from the given handles via BlockManager,
-// merges and de-duplicates them, and returns a sorted slice ready to be
-// written as a new SSTable.
+// mergeTables reads all records from the given handles, merges and de-duplicates
+// them, and returns a sorted slice ready to be written as a new SSTable.
 //
-// Rules (from spec and presentation):
-//   - Of two records with the same key, keep the one with the higher Timestamp.
-//   - Expired TTL records (now > Timestamp+TTL) are always dropped.
-//   - Tombstones are preserved unless isDeepest is true: on the last level
-//     there is no older version below, so tombstones can be safely dropped.
-func mergeTables(bm *block.FileBlockManager, blockSize int, tables []*Handle, isDeepest bool) ([]types.Record, error) {
+// Standard records: newest timestamp wins, expired TTL dropped, tombstones
+// kept unless isDeepest (on the last level no older version exists below).
+//
+// Probabilistic records (BloomFilter, CountMinSketch, HyperLogLog, SimHash):
+// Instead of carrying all ADD ops forward, we reconstruct the final state and
+// emit a single SNAPSHOT record, dropping the individual ops. This is the
+// snapshot compaction behaviour required by the spec (section 2.3 note).
+func mergeTables(bm *block.FileBlockManager, blockSize int, tables []*Handle, isDeepest bool, ps *probabilistic.ProbabilisticStore) ([]types.Record, error) {
 	all := make([]types.Record, 0, 256)
 
 	for _, h := range tables {
@@ -31,7 +33,7 @@ func mergeTables(bm *block.FileBlockManager, blockSize int, tables []*Handle, is
 		return nil, nil
 	}
 
-	// Sort: primary key asc, secondary timestamp desc (newest first).
+	// Sort: primary key asc, secondary timestamp desc (newest first within a key).
 	sort.Slice(all, func(i, j int) bool {
 		if all[i].Key != all[j].Key {
 			return all[i].Key < all[j].Key
@@ -40,25 +42,59 @@ func mergeTables(bm *block.FileBlockManager, blockSize int, tables []*Handle, is
 	})
 
 	now := time.Now().UnixNano()
-	seen := make(map[string]bool, len(all))
 	out := make([]types.Record, 0, len(all))
 
-	for _, rec := range all {
-		if seen[rec.Key] {
-			continue // already kept the newest version
+	// Walk through records grouped by key.
+	i := 0
+	for i < len(all) {
+		key := all[i].Key
+
+		// Collect all records for this key.
+		j := i
+		for j < len(all) && all[j].Key == key {
+			j++
 		}
-		seen[rec.Key] = true
+		group := all[i:j] // sorted newest-first within the group
+		i = j
+
+		// ── Probabilistic records: snapshot compaction ─────────────────────
+		if ps != nil && !group[0].Tombstone && probabilistic.IsProbabilisticValue(group[0].Value) {
+			// Sort oldest-first for Reconstruct (it replays ops in order).
+			sorted := make([]types.Record, len(group))
+			copy(sorted, group)
+			sort.Slice(sorted, func(a, b int) bool {
+				return sorted[a].Timestamp < sorted[b].Timestamp
+			})
+
+			snaps, err := ps.CompactionSnapshot(sorted)
+			if err != nil {
+				return nil, err
+			}
+			// snaps is empty if the structure was deleted — drop all records.
+			out = append(out, snaps...)
+			continue
+		}
+
+		// ── Standard records: keep newest version only ─────────────────────
+		// group[0] is the newest (sorted desc). Check TTL and tombstone.
+		newest := group[0]
 
 		// Drop expired TTL.
-		if rec.TTL > 0 && now > rec.Timestamp+rec.TTL {
+		if newest.TTL > 0 && now > newest.Timestamp+newest.TTL {
 			continue
 		}
-		// On the deepest level, tombstones can be garbage-collected.
-		if isDeepest && rec.Tombstone {
+		// Drop tombstones on the deepest level.
+		if isDeepest && newest.Tombstone {
 			continue
 		}
-		out = append(out, rec)
+		out = append(out, newest)
 	}
+
+	// Re-sort output ascending by key (probabilistic snapshots may have
+	// disrupted the order if keys interleave with normal records).
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Key < out[j].Key
+	})
 
 	return out, nil
 }
