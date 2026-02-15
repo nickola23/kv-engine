@@ -5,6 +5,7 @@ import (
 	"KVengine-NASP/internal/block"
 	"KVengine-NASP/internal/cache"
 	"KVengine-NASP/internal/config"
+	"KVengine-NASP/internal/lsm"
 	"KVengine-NASP/internal/memtable"
 	"KVengine-NASP/internal/probabilistic"
 	"KVengine-NASP/internal/rate"
@@ -12,23 +13,24 @@ import (
 	"KVengine-NASP/internal/wal"
 	"KVengine-NASP/pkg/types"
 	"fmt"
+	"os"
 	"time"
 )
 
 // KVEngine is the main storage engine implementation
 type KVEngine struct {
 	// Core components
-	wal      *wal.WAL
-	memtable Memtable
-	lsmTree  LSMTree
-	cache    Cache
-	blockMgr *block.FileBlockManager
+	wal       *wal.WAL
+	memtable  Memtable
+	lsmTree   LSMTree
+	cache     Cache
+	blockMgr  *block.FileBlockManager
 
 	// Optional components
 	rateLimiter        RateLimiter
 	snapshotMgr        SnapshotManager
 	backupMgr          BackupManager
-	probabilisticStore ProbabilisticStore
+	probabilisticStore *probabilistic.ProbabilisticStore
 
 	// SSTable management
 	sstableWriter SSTableWriter
@@ -43,6 +45,9 @@ type KVEngine struct {
 	// Memtable management (for multi-memtable support)
 	activeMemtable     Memtable
 	immutableMemtables []Memtable
+
+	// SSTable ID counter
+	sstableCounter int
 }
 
 // NewEngine creates and initializes a new KV engine from config file
@@ -60,6 +65,7 @@ func NewEngine(configPath string) (*KVEngine, error) {
 	engine := &KVEngine{
 		config:             &cfg,
 		immutableMemtables: make([]Memtable, 0),
+		sstableCounter:     1,
 	}
 
 	// Initialize components in order
@@ -72,6 +78,11 @@ func NewEngine(configPath string) (*KVEngine, error) {
 
 // initialize sets up all engine components
 func (e *KVEngine) initialize() error {
+	// Ensure data directories exist
+	if err := e.ensureDirectories(); err != nil {
+		return types.New(types.ErrIO, "initialize", fmt.Errorf("failed to create directories: %w", err))
+	}
+
 	// Initialize BlockManager
 	blockSizeBytes := uint64(e.config.Block.BlockSizeKB * 1024)
 	blockCacheCapacity := e.config.BlockCache.MaxBlocks
@@ -101,15 +112,20 @@ func (e *KVEngine) initialize() error {
 	// Initialize Memtable
 	e.activeMemtable = memtable.New(e.config.Memtable)
 
-	// Initialize SSTable Writer/Reader
-	e.sstableWriter = NewEngineSSTableWriter(e.config, e.blockMgr)
-	e.sstableReader = NewEngineSSTableReader(e.config, e.blockMgr)
+	// Initialize ProbabilisticStore
+	hashSeed := uint64(12345)
+	e.probabilisticStore = probabilistic.NewProbabilisticStore(hashSeed)
 
-	// Initialize LSM Tree
-	e.lsmTree, err = NewEngineLSMTree(e.config, e.sstableReader, e.blockMgr)
+	// Initialize LSM Tree with real lsm package
+	lsmTree, err := lsm.NewTree(*e.config, e.blockMgr, e.probabilisticStore)
 	if err != nil {
 		return types.New(types.ErrInternal, "initialize", fmt.Errorf("failed to create LSM tree: %w", err))
 	}
+	e.lsmTree = &LSMTreeAdapter{tree: lsmTree}
+
+	// Initialize SSTable Writer/Reader
+	e.sstableWriter = NewEngineSSTableWriter(e.config, e.blockMgr, &e.sstableCounter)
+	e.sstableReader = NewEngineSSTableReader(e.config, e.blockMgr)
 
 	// Initialize RateLimiter (if enabled)
 	if e.config.RateLimit.Enabled {
@@ -119,13 +135,28 @@ func (e *KVEngine) initialize() error {
 		)
 	}
 
-	// Initialize ProbabilisticStore
-	hashSeed := uint64(12345)
-	e.probabilisticStore = probabilistic.NewProbabilisticStore(hashSeed)
-
 	// Replay WAL to restore state
 	if err := e.replayWAL(); err != nil {
 		return types.New(types.ErrWAL, "initialize", fmt.Errorf("failed to replay WAL: %w", err))
+	}
+
+	return nil
+}
+
+// ensureDirectories creates all necessary data directories
+func (e *KVEngine) ensureDirectories() error {
+	dirs := []string{
+		e.config.Paths.DataDir,
+		e.config.Paths.WALDir,
+		e.config.Paths.SSTableDir,
+		e.config.Paths.BackupDir,
+		e.config.Paths.CheckpointDir,
+	}
+
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -340,7 +371,7 @@ func (e *KVEngine) performFlush() error {
 		}
 	}
 
-	// Write SSTable
+	// Write SSTable using sstable.Flush
 	sstHandle, err := e.sstableWriter.Write(records)
 	if err != nil {
 		return types.New(types.ErrSSTable, "performFlush", fmt.Errorf("SSTable write failed: %w", err))
@@ -379,12 +410,14 @@ func (e *KVEngine) PrefixScan(prefix string, pageNumber int, pageSize int) ([]ty
 
 	var allRecords []types.Record
 
+	// Scan LSM tree
 	lsmRecords, err := e.lsmTree.PrefixScan(prefix)
 	if err != nil {
 		return nil, types.New(types.ErrSSTable, "PrefixScan", fmt.Errorf("LSM prefix scan failed: %w", err))
 	}
 	allRecords = append(allRecords, lsmRecords...)
 
+	// Merge and filter
 	mergedRecords := e.mergeRecords(allRecords)
 	filteredRecords := e.filterRecords(mergedRecords)
 
@@ -399,6 +432,7 @@ func (e *KVEngine) RangeScan(min string, max string, pageNumber int, pageSize in
 
 	var allRecords []types.Record
 
+	// Scan LSM tree
 	lsmRecords, err := e.lsmTree.RangeScan(min, max)
 	if err != nil {
 		return nil, types.New(types.ErrSSTable, "RangeScan", fmt.Errorf("LSM range scan failed: %w", err))
@@ -803,12 +837,12 @@ func (e *KVEngine) extractStructureType(data []byte) (uint8, error) {
 
 // GetMemtableStats returns statistics about memtables
 type MemtableStats struct {
-	ActiveSize     int
-	ActiveIsFull   bool
-	ImmutableCount int
-	ImmutableSizes []int
-	TotalRecords   int
-	Implementation string
+	ActiveSize       int
+	ActiveIsFull     bool
+	ImmutableCount   int
+	ImmutableSizes   []int
+	TotalRecords     int
+	Implementation   string
 }
 
 func (e *KVEngine) GetMemtableStats() MemtableStats {
@@ -893,15 +927,15 @@ func (e *KVEngine) SyncWAL() error {
 type EngineSSTableWriter struct {
 	config   *config.Config
 	blockMgr *block.FileBlockManager
-	nextID   int
+	counter  *int // Pointer to engine's counter
 }
 
 // NewEngineSSTableWriter creates a new SSTable writer
-func NewEngineSSTableWriter(cfg *config.Config, blockMgr *block.FileBlockManager) SSTableWriter {
+func NewEngineSSTableWriter(cfg *config.Config, blockMgr *block.FileBlockManager, counter *int) SSTableWriter {
 	return &EngineSSTableWriter{
 		config:   cfg,
 		blockMgr: blockMgr,
-		nextID:   1,
+		counter:  counter,
 	}
 }
 
@@ -916,23 +950,23 @@ func (w *EngineSSTableWriter) Write(records []types.Record) (SSTableHandle, erro
 		Records:   records,
 		Config:    *w.config,
 		BlockMgr:  w.blockMgr,
-		SSTableID: w.nextID,
+		SSTableID: *w.counter,
 	}
-	w.nextID++
+	*w.counter++
 
 	handle, err := sstable.Flush(fc)
 	if err != nil {
 		return nil, err
 	}
 
-	// Wrap in engine handle
+	// Wrap in engine handle that implements the interface
 	return &EngineSSTableHandle{
 		basePath:   handle.BasePath,
 		minKey:     handle.MinKey,
 		maxKey:     handle.MaxKey,
 		timestamp:  handle.Timestamp,
 		singleFile: handle.SingleFile,
-		level:      0,
+		level:      0, // Always insert at L0
 	}, nil
 }
 
@@ -984,17 +1018,17 @@ func NewEngineSSTableReader(cfg *config.Config, blockMgr *block.FileBlockManager
 	}
 }
 
-// Get retrieves a record from an SSTable
+// Get retrieves a record from an SSTable (called through LSMTree)
 func (r *EngineSSTableReader) Get(key string) (types.Record, bool, error) {
 	return types.Record{}, false, fmt.Errorf("Get should be called through LSMTree")
 }
 
-// PrefixScan scans records with given prefix
+// PrefixScan scans records with given prefix (called through LSMTree)
 func (r *EngineSSTableReader) PrefixScan(prefix string) ([]types.Record, error) {
 	return nil, fmt.Errorf("PrefixScan should be called through LSMTree")
 }
 
-// RangeScan scans records in range
+// RangeScan scans records in range (called through LSMTree)
 func (r *EngineSSTableReader) RangeScan(min string, max string) ([]types.Record, error) {
 	return nil, fmt.Errorf("RangeScan should be called through LSMTree")
 }
@@ -1005,197 +1039,35 @@ func (r *EngineSSTableReader) ValidateMerkle() error {
 }
 
 // ============================================================================
-// LSM Tree Implementation
+// LSM Tree Adapter - Wraps lsm.Tree to implement engine.LSMTree interface
 // ============================================================================
 
-// EngineLSMTree implements LSMTree interface
-type EngineLSMTree struct {
-	config   *config.Config
-	reader   SSTableReader
-	blockMgr *block.FileBlockManager
-	levels   [][]*EngineSSTableHandle
-	maxLevel int
+// LSMTreeAdapter wraps lsm.Tree and adapts it to engine.LSMTree interface
+type LSMTreeAdapter struct {
+	tree *lsm.Tree
 }
 
-// NewEngineLSMTree creates a new LSM tree
-func NewEngineLSMTree(cfg *config.Config, reader SSTableReader, blockMgr *block.FileBlockManager) (LSMTree, error) {
-	maxLevels := cfg.LSM.MaxLevels
-	if maxLevels <= 0 {
-		maxLevels = 5
-	}
-
-	tree := &EngineLSMTree{
-		config:   cfg,
-		reader:   reader,
-		blockMgr: blockMgr,
-		levels:   make([][]*EngineSSTableHandle, maxLevels),
-		maxLevel: maxLevels,
-	}
-
-	for i := 0; i < maxLevels; i++ {
-		tree.levels[i] = make([]*EngineSSTableHandle, 0)
-	}
-
-	return tree, nil
-}
-
-// Insert adds a new SSTable to the tree (always at L0)
-func (t *EngineLSMTree) Insert(table SSTableHandle) error {
-	handle, ok := table.(*EngineSSTableHandle)
-	if !ok {
-		return fmt.Errorf("invalid SSTable handle type")
-	}
-
-	handle.level = 0
-	t.levels[0] = append(t.levels[0], handle)
-
-	return nil
+// Insert adds a new SSTable to the tree
+func (a *LSMTreeAdapter) Insert(table SSTableHandle) error {
+	return a.tree.Insert(table)
 }
 
 // Search finds a key in the LSM tree
-func (t *EngineLSMTree) Search(key string) (types.Record, bool, error) {
-	// Search from L0 downwards
-	for level := 0; level < t.maxLevel; level++ {
-		tables := t.levels[level]
-
-		if level == 0 {
-			// L0: check newest tables first
-			for i := len(tables) - 1; i >= 0; i-- {
-				table := tables[i]
-
-				if key < table.minKey || key > table.maxKey {
-					continue
-				}
-
-				// Use sstable.NewSSTableReader to read
-				reader, err := sstable.NewSSTableReader(table.basePath, t.config.SSTable.SingleFile, t.blockMgr)
-				if err != nil {
-					continue
-				}
-
-				record, found, err := reader.Get(key)
-				if err != nil {
-					continue
-				}
-
-				if found {
-					return record, true, nil
-				}
-			}
-		} else {
-			// Other levels: non-overlapping tables
-			for _, table := range tables {
-				if key < table.minKey || key > table.maxKey {
-					continue
-				}
-
-				reader, err := sstable.NewSSTableReader(table.basePath, t.config.SSTable.SingleFile, t.blockMgr)
-				if err != nil {
-					continue
-				}
-
-				record, found, err := reader.Get(key)
-				if err != nil {
-					continue
-				}
-
-				if found {
-					return record, true, nil
-				}
-			}
-		}
-	}
-
-	return types.Record{}, false, nil
+func (a *LSMTreeAdapter) Search(key string) (types.Record, bool, error) {
+	return a.tree.Search(key)
 }
 
 // PrefixScan scans for keys with given prefix
-func (t *EngineLSMTree) PrefixScan(prefix string) ([]types.Record, error) {
-	var allRecords []types.Record
-
-	for level := 0; level < t.maxLevel; level++ {
-		for _, table := range t.levels[level] {
-			if prefix > table.maxKey {
-				continue
-			}
-
-			// Simplified - production would use sstable readers
-		}
-	}
-
-	return allRecords, nil
+func (a *LSMTreeAdapter) PrefixScan(prefix string) ([]types.Record, error) {
+	return a.tree.PrefixScan(prefix)
 }
 
 // RangeScan scans for keys in given range
-func (t *EngineLSMTree) RangeScan(min string, max string) ([]types.Record, error) {
-	var allRecords []types.Record
-
-	for level := 0; level < t.maxLevel; level++ {
-		for _, table := range t.levels[level] {
-			if max < table.minKey || min > table.maxKey {
-				continue
-			}
-
-			// Simplified - production would use sstable readers
-		}
-	}
-
-	return allRecords, nil
+func (a *LSMTreeAdapter) RangeScan(min string, max string) ([]types.Record, error) {
+	return a.tree.RangeScan(min, max)
 }
 
 // Compact performs compaction
-func (t *EngineLSMTree) Compact() error {
-	strategy := t.config.LSM.Compaction.Strategy
-
-	switch strategy {
-	case "size-tiered":
-		return t.sizetieredCompaction()
-	case "leveled":
-		return t.leveledCompaction()
-	default:
-		return t.sizetieredCompaction()
-	}
-}
-
-// sizetieredCompaction implements size-tiered compaction
-func (t *EngineLSMTree) sizetieredCompaction() error {
-	maxTables := t.config.LSM.Compaction.SizeTiered.MaxTablesPerLevel
-
-	for level := 0; level < t.maxLevel-1; level++ {
-		if len(t.levels[level]) >= maxTables {
-			if err := t.compactLevel(level); err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
-}
-
-// leveledCompaction implements leveled compaction
-func (t *EngineLSMTree) leveledCompaction() error {
-	if len(t.levels[0]) >= 4 {
-		return t.compactLevel(0)
-	}
-
-	return nil
-}
-
-// compactLevel compacts a specific level
-func (t *EngineLSMTree) compactLevel(level int) error {
-	if level >= t.maxLevel-1 {
-		return nil
-	}
-
-	tables := t.levels[level]
-	if len(tables) == 0 {
-		return nil
-	}
-
-	// Merge and compact tables
-	// Simplified implementation
-
-	t.levels[level] = make([]*EngineSSTableHandle, 0)
-
-	return nil
+func (a *LSMTreeAdapter) Compact() error {
+	return a.tree.Compact()
 }
