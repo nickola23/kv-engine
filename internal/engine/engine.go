@@ -5,6 +5,7 @@ import (
 	"KVengine-NASP/internal/block"
 	"KVengine-NASP/internal/cache"
 	"KVengine-NASP/internal/config"
+	"KVengine-NASP/internal/memtable"
 	"KVengine-NASP/internal/probabilistic"
 	"KVengine-NASP/internal/rate"
 	"KVengine-NASP/pkg/types"
@@ -87,8 +88,8 @@ func (e *KVEngine) initialize() error {
 	// TODO: Initialize WAL
 	// e.wal = wal.New(e.config.Paths.WALDir, e.config.WAL, e.blockMgr)
 
-	// TODO: Initialize Memtable
-	// e.activeMemtable = memtable.New(e.config.Memtable)
+	// Initialize Memtable
+	e.activeMemtable = memtable.New(e.config.Memtable)
 
 	// TODO: Initialize SSTable Writer/Reader
 	// e.sstableWriter = sstable.NewWriter(e.config, e.blockMgr)
@@ -363,12 +364,22 @@ func (e *KVEngine) performFlush() error {
 		return nil // Nothing to flush
 	}
 
-	// Move active to immutable (if using multi-memtable)
+	// Handle multi-memtable logic
 	if e.config.Memtable.TableCount > 1 {
+		// Move current active to immutable list
+		// The active memtable is already flushed (empty), but we keep reference
+		// in case there are concurrent reads during flush
 		e.immutableMemtables = append(e.immutableMemtables, e.activeMemtable)
 
-		// TODO: Create new active memtable
-		// e.activeMemtable = memtable.New(e.config.Memtable)
+		// Create new active memtable
+		e.activeMemtable = memtable.New(e.config.Memtable)
+
+		// If we have too many immutable memtables, remove the oldest one
+		// after we successfully write to SSTable
+		if len(e.immutableMemtables) > e.config.Memtable.TableCount {
+			// Keep only the last TableCount immutable memtables
+			e.immutableMemtables = e.immutableMemtables[1:]
+		}
 	}
 
 	// Write SSTable to disk (using BlockManager internally)
@@ -383,16 +394,14 @@ func (e *KVEngine) performFlush() error {
 	}
 
 	// Truncate WAL after successful flush
-	// TODO: Get LSN from last flushed record
+	// TODO: Get LSN from last flushed record when WAL is implemented
 	// lastLSN := records[len(records)-1].LSN
 	// if err := e.wal.Truncate(lastLSN); err != nil {
 	//     return types.New(types.ErrWAL, "performFlush", fmt.Errorf("WAL truncate failed: %w", err))
 	// }
 
-	// Remove flushed immutable memtable
-	if e.config.Memtable.TableCount > 1 && len(e.immutableMemtables) > 0 {
-		e.immutableMemtables = e.immutableMemtables[1:]
-	}
+	// For single memtable mode, we already flushed above
+	// For multi-memtable mode, immutable tables are cleaned up above
 
 	// Check if compaction is needed after flush
 	if err := e.lsmTree.Compact(); err != nil {
@@ -723,6 +732,7 @@ func (e *KVEngine) EnableRateLimit(tokens int, refillInterval time.Duration) {
 }
 
 // GetProbabilisticStore returns the probabilistic store for creating and querying
+// probabilistic data structures (Bloom Filter, Count-Min Sketch, HyperLogLog, SimHash)
 func (e *KVEngine) GetProbabilisticStore() ProbabilisticStore {
 	return e.probabilisticStore
 }
@@ -912,4 +922,43 @@ func (e *KVEngine) extractStructureType(data []byte) (uint8, error) {
 		return 0, types.New(types.ErrCorruptedData, "extractStructureType", fmt.Errorf("invalid data length"))
 	}
 	return data[0], nil
+}
+
+// GetMemtableStats returns statistics about memtables (useful for debugging)
+type MemtableStats struct {
+	ActiveSize       int
+	ActiveIsFull     bool
+	ImmutableCount   int
+	ImmutableSizes   []int
+	TotalRecords     int
+	Implementation   string
+}
+
+func (e *KVEngine) GetMemtableStats() MemtableStats {
+	stats := MemtableStats{
+		ActiveSize:     e.activeMemtable.Size(),
+		ActiveIsFull:   e.activeMemtable.IsFull(),
+		ImmutableCount: len(e.immutableMemtables),
+		ImmutableSizes: make([]int, len(e.immutableMemtables)),
+		Implementation: e.config.Memtable.Implementation,
+	}
+
+	stats.TotalRecords = stats.ActiveSize
+	for i, immutable := range e.immutableMemtables {
+		size := immutable.Size()
+		stats.ImmutableSizes[i] = size
+		stats.TotalRecords += size
+	}
+
+	return stats
+}
+
+// GetActiveMemtable returns the active memtable (for testing/debugging)
+func (e *KVEngine) GetActiveMemtable() Memtable {
+	return e.activeMemtable
+}
+
+// GetImmutableMemtables returns immutable memtables (for testing/debugging)
+func (e *KVEngine) GetImmutableMemtables() []Memtable {
+	return e.immutableMemtables
 }
