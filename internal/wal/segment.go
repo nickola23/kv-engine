@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"KVengine-NASP/internal/engine"
+	"KVengine-NASP/internal/block"
 	"KVengine-NASP/pkg/types"
 )
 
@@ -28,11 +28,31 @@ type Segment struct {
 	curBlocks    uint64              // Current number of written blocks
 	maxLSN       uint64              // Largest LSN (Log Sequence Number) in this segment
 	persisted    bool                // Flag indicating whether segment has been persisted to disk
-	blockManager engine.BlockManager // Block manager for I/O operations
+	blockManager *block.FileBlockManager // Block manager for I/O operations
+}
+
+func (s *Segment) ID() int {
+	return s.id
+}
+
+func (s *Segment) MaxLSN() uint64 {
+	return s.maxLSN
+}
+
+func (s *Segment) CurBlocks() uint64 {
+	return s.curBlocks
+}
+
+func (s *Segment) Persisted() bool {
+	return s.persisted
+}
+
+func (s *Segment) SetPersisted(p bool) {
+	s.persisted = p
 }
 
 // NewSegment creates a new WAL segment file on disk
-func NewSegment(dir string, id int, blockSize uint64, maxBlocks uint64, blockManager engine.BlockManager) (*Segment, error) {
+func NewSegment(dir string, id int, blockSize uint64, maxBlocks uint64, blockManager *block.FileBlockManager) (*Segment, error) {
 	// Construct file path, e.g., "wal_dir/segment_1.log"
 	path := filepath.Join(dir, fmt.Sprintf("segment_%d.log", id))
 
@@ -128,7 +148,7 @@ func (s *Segment) writeFragment(recordType RecordType, data []byte) error {
 	// Remaining bytes are already zero (padding)
 
 	// Write block using BlockManager
-	err := s.blockManager.WriteBlock(s.path, s.curBlocks, blockBuf)
+	err := s.blockManager.WriteBlock(s.path, block.BlockID(s.curBlocks), blockBuf)
 	if err != nil {
 		return types.New(types.ErrWAL, "writeFragment.WriteBlock", err)
 	}
@@ -149,7 +169,7 @@ func (s *Segment) ReadRecord(startBlock uint64) (*Record, uint64, error) {
 
 	for {
 		// Read block using BlockManager
-		blockData, err := s.blockManager.ReadBlock(s.path, currentBlock)
+		blockData, err := s.blockManager.ReadBlock(s.path, block.BlockID(currentBlock))
 		if err != nil {
 			return nil, 0, types.New(types.ErrWAL, "ReadRecord.ReadBlock", err)
 		}

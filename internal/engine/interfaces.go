@@ -7,6 +7,7 @@ package engine
 
 import (
 	"KVengine-NASP/pkg/types"
+	"KVengine-NASP/internal/wal"
 )
 
 type Engine interface {
@@ -30,7 +31,7 @@ type Iterator interface {
 }
 
 type WAL interface {
-	Append(record types.Record) error
+	Append(record wal.Record) error
 	Replay() ([]types.Record, error)
 	Truncate(uptoLSN uint64) error
 }

@@ -3,9 +3,8 @@ package wal
 import (
 	"fmt"
 	"os"
-	"time"
 
-	"KVengine-NASP/internal/engine"
+	"KVengine-NASP/internal/block"
 	"KVengine-NASP/pkg/types"
 )
 
@@ -16,11 +15,19 @@ type WAL struct {
 	blocksPerSegment uint64              // Maximum number of blocks per segment
 	segments         []*Segment          // List of all segments in the WAL
 	activeSeg        *Segment            // Currently active segment for appending
-	blockManager     engine.BlockManager // Block manager for I/O operations
+	blockManager     *block.FileBlockManager // Block manager for I/O operations
+}
+
+func (w *WAL) Segments() []*Segment {
+	return  w.segments
+}
+
+func (w *WAL) ActiveSeg() *Segment {
+	return  w.activeSeg
 }
 
 // NewWAL creates a new WAL instance with BlockManager
-func NewWAL(dir string, blockSize uint64, blocksPerSegment uint64, blockManager engine.BlockManager) (*WAL, error) {
+func NewWAL(dir string, blockSize uint64, blocksPerSegment uint64, blockManager *block.FileBlockManager) (*WAL, error) {
 	// Ensure the WAL directory exists
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, types.New(types.ErrWAL, "NewWAL", err)
@@ -49,7 +56,7 @@ func NewWAL(dir string, blockSize uint64, blocksPerSegment uint64, blockManager 
 }
 
 // OpenWAL opens an existing WAL from disk
-func OpenWAL(dir string, blockSize uint64, blocksPerSegment uint64, blockManager engine.BlockManager) (*WAL, error) {
+func OpenWAL(dir string, blockSize uint64, blocksPerSegment uint64, blockManager *block.FileBlockManager) (*WAL, error) {
 	// Validate block size
 	if blockSize != 4096 && blockSize != 8192 && blockSize != 16384 {
 		return nil, types.New(types.ErrInvalidConfig, "OpenWAL", fmt.Errorf("invalid block size %d", blockSize))
@@ -125,7 +132,7 @@ func OpenWAL(dir string, blockSize uint64, blocksPerSegment uint64, blockManager
 }
 
 // Append adds a new record to the WAL (implements engine.WAL interface)
-func (w *WAL) Append(record types.Record) error {
+func (w *WAL) Append(record *Record) error {
 	// Check if the current segment is full
 	if w.activeSeg.curBlocks >= w.activeSeg.maxBlocks {
 		// Create a new segment
@@ -137,16 +144,8 @@ func (w *WAL) Append(record types.Record) error {
 		w.activeSeg = newSeg
 	}
 
-	// Create internal Record from types.Record
-	rec := &Record{
-		Key:       record.Key,
-		Value:     record.Value,
-		Tombstone: record.Tombstone,
-		Timestamp: time.Unix(0, record.Timestamp), // Convert int64 nanoseconds to time.Time
-	}
-
 	// Write the record to the active segment
-	if err := w.activeSeg.WriteRecord(rec); err != nil {
+	if err := w.activeSeg.WriteRecord(record); err != nil {
 		return types.New(types.ErrWAL, "Append.WriteRecord", err)
 	}
 

@@ -102,8 +102,9 @@ func (e *KVEngine) initialize() error {
 	blockSize := e.config.WAL.SegmentBlockSize * 1024 / e.config.WAL.SegmentMaxRecords
 	e.wal, err = wal.NewWAL(
 		e.config.Paths.WALDir,
-		blockSize,
-		e.config.WAL.SegmentMaxRecords,
+		uint64(blockSize),
+		uint64(e.config.WAL.SegmentMaxRecords),
+		e.blockMgr,
 	)
 	if err != nil {
 		return types.New(types.ErrWAL, "initialize", fmt.Errorf("failed to create WAL: %w", err))
@@ -197,7 +198,7 @@ func (e *KVEngine) PutWithTTL(key string, value []byte, ttl int64) error {
 	}
 
 	// WRITE PATH Step 1: Append to WAL
-	walRecord := wal.NewRecord(key, value)
+	walRecord := wal.NewRecord(key, value, false)
 	if err := e.wal.Append(walRecord); err != nil {
 		return types.New(types.ErrWAL, "Put", fmt.Errorf("WAL append failed: %w", err))
 	}
@@ -328,7 +329,7 @@ func (e *KVEngine) Delete(key string) error {
 		return types.New(types.ErrRateLimited, "Delete", fmt.Errorf("rate limit exceeded"))
 	}
 
-	walRecord := wal.NewRecord(key, nil)
+	walRecord := wal.NewRecord(key, nil, true)
 	if err := e.wal.Append(walRecord); err != nil {
 		return types.New(types.ErrWAL, "Delete", fmt.Errorf("WAL append failed: %w", err))
 	}
@@ -383,12 +384,12 @@ func (e *KVEngine) performFlush() error {
 	}
 
 	// Truncate WAL
-	if len(e.wal.Segments) > 0 {
-		activeSeg := e.wal.ActiveSeg
-		if activeSeg != nil && activeSeg.MaxLSN > 0 {
-			activeSeg.Persisted = true
+	if len(e.wal.Segments()) > 0 {
+		activeSeg := e.wal.ActiveSeg()
+		if activeSeg != nil && activeSeg.MaxLSN() > 0 {
+			activeSeg.SetPersisted(true)
 
-			if err := e.wal.Truncate(activeSeg.MaxLSN); err != nil {
+			if err := e.wal.Truncate(activeSeg.MaxLSN()); err != nil {
 				fmt.Printf("WAL truncate warning: %v\n", err)
 			}
 		}
@@ -470,7 +471,7 @@ func (e *KVEngine) BatchWrite(entries []types.Record) error {
 	}
 
 	for _, record := range entries {
-		walRecord := wal.NewRecord(record.Key, record.Value)
+		walRecord := wal.NewRecord(record.Key, record.Value, false)
 		if err := e.wal.Append(walRecord); err != nil {
 			return types.New(types.ErrWAL, "BatchWrite", fmt.Errorf("batch WAL append failed: %w", err))
 		}
@@ -612,7 +613,7 @@ func (e *KVEngine) Close() error {
 	}
 
 	if e.wal != nil {
-		for _, seg := range e.wal.Segments {
+		for _, seg := range e.wal.Segments() {
 			if err := seg.Close(); err != nil {
 				fmt.Printf("WAL segment close warning: %v\n", err)
 			}
@@ -889,16 +890,16 @@ type WALStats struct {
 
 func (e *KVEngine) GetWALStats() WALStats {
 	stats := WALStats{
-		SegmentCount: len(e.wal.Segments),
+		SegmentCount: len(e.wal.Segments()),
 	}
 
-	if e.wal.ActiveSeg != nil {
-		stats.ActiveSegmentID = e.wal.ActiveSeg.ID
-		stats.MaxLSN = e.wal.ActiveSeg.MaxLSN
+	if e.wal.ActiveSeg() != nil {
+		stats.ActiveSegmentID = e.wal.ActiveSeg().ID()
+		stats.MaxLSN = e.wal.ActiveSeg().MaxLSN()
 	}
 
-	for _, seg := range e.wal.Segments {
-		stats.TotalBlocks += seg.CurBlocks
+	for _, seg := range e.wal.Segments() {
+		stats.TotalBlocks += int(seg.CurBlocks())
 	}
 
 	return stats
@@ -910,8 +911,8 @@ func (e *KVEngine) SyncWAL() error {
 		return types.New(types.ErrInternal, "SyncWAL", fmt.Errorf("WAL not initialized"))
 	}
 
-	if e.wal.ActiveSeg != nil {
-		if err := e.wal.ActiveSeg.Sync(); err != nil {
+	if e.wal.ActiveSeg() != nil {
+		if err := e.wal.ActiveSeg().Sync(); err != nil {
 			return types.New(types.ErrWAL, "SyncWAL", err)
 		}
 	}
