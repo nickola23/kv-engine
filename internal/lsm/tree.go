@@ -22,6 +22,7 @@ package lsm
 
 import (
 	"KVengine-NASP/internal/config"
+	"KVengine-NASP/internal/probabilistic"
 	"KVengine-NASP/pkg/types"
 	"KVengine-NASP/internal/block"
 	"fmt"
@@ -38,13 +39,14 @@ type Tree struct {
 	comp      Compactor
 	cfg       config.Config
 	bm        *block.FileBlockManager
-	blockSize int    // block size in bytes (from config)
+	blockSize int
+	ps        *probabilistic.ProbabilisticStore
 	counter   uint64
 }
 
 // NewTree creates a fully initialised LSM Tree using the provided BlockManager
 // and configuration, then reloads any SSTables persisted from a previous run.
-func NewTree(cfg config.Config, bm *block.FileBlockManager) (*Tree, error) {
+func NewTree(cfg config.Config, bm *block.FileBlockManager, ps *probabilistic.ProbabilisticStore) (*Tree, error) {
 	maxLevels := cfg.LSM.MaxLevels
 	if maxLevels < 1 {
 		maxLevels = 5
@@ -72,6 +74,7 @@ func NewTree(cfg config.Config, bm *block.FileBlockManager) (*Tree, error) {
 		cfg:       cfg,
 		bm:        bm,
 		blockSize: cfg.Block.BlockSizeKB * 1024,
+		ps:        ps,
 	}
 
 	if err := t.loadFromDisk(); err != nil {
@@ -238,7 +241,7 @@ func (t *Tree) loadFromDisk() error {
 			li = 0
 		}
 
-		min, max := indexKeyRange(t.bm, t.blockSize, fullPath+".index")
+		min, max := indexKeyRange(t.bm, fullPath+".index")
 		var sizeB int64
 		if info, err := os.Stat(fullPath + ".data"); err == nil {
 			sizeB = info.Size()

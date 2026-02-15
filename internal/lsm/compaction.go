@@ -67,7 +67,7 @@ func (c *SizeTieredCompactor) Compact(t *Tree, li int) error {
 	}
 
 	// Merge all tables on this level into a sorted, de-duplicated slice.
-	merged, err := mergeTables(t.bm, t.blockSize, tables, isDeepest)
+	merged, err := mergeTables(t.bm, t.blockSize, tables, isDeepest, t.ps)
 	if err != nil {
 		return types.New(types.ErrCompaction, "SizeTieredCompactor.Compact",
 			fmt.Errorf("merge level %d: %w", li, err))
@@ -187,7 +187,7 @@ func (c *LeveledCompactor) Compact(t *Tree, li int) error {
 	}
 
 	inputs := append(selected, overlap...)
-	merged, err := mergeTables(t.bm, t.blockSize, inputs, isDeepest)
+	merged, err := mergeTables(t.bm, t.blockSize, inputs, isDeepest, t.ps)
 	if err != nil {
 		return types.New(types.ErrCompaction, "LeveledCompactor.Compact",
 			fmt.Errorf("merge level %d: %w", li, err))
