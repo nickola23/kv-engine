@@ -1,99 +1,195 @@
 package wal
 
 import (
-	"KVengine-NASP/pkg/types"
 	"fmt"
 	"os"
+	"time"
+
+	"KVengine-NASP/internal/engine"
+	"KVengine-NASP/pkg/types"
 )
 
 // WAL manages the Write-Ahead Log (WAL)
 type WAL struct {
-	Dir              string     // Directory where WAL segments are stored
-	BlockSize        int        // Size of each block in bytes
-	BlocksPerSegment int        // Maximum number of blocks per segment
-	Segments         []*Segment // List of all segments in the WAL
-	ActiveSeg        *Segment   // Currently active segment for appending
+	dir              string              // Directory where WAL segments are stored
+	blockSize        uint64              // Size of each block in bytes
+	blocksPerSegment uint64              // Maximum number of blocks per segment
+	segments         []*Segment          // List of all segments in the WAL
+	activeSeg        *Segment            // Currently active segment for appending
+	blockManager     engine.BlockManager // Block manager for I/O operations
 }
 
-// NewWAL creates a new WAL instance
-func NewWAL(dir string, blockSize, blocksPerSegment int) (*WAL, error) {
+// NewWAL creates a new WAL instance with BlockManager
+func NewWAL(dir string, blockSize uint64, blocksPerSegment uint64, blockManager engine.BlockManager) (*WAL, error) {
 	// Ensure the WAL directory exists
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, types.New(types.ErrWAL, "NewWAL", err)
 	}
 
+	// Validate block size
+	if blockSize != 4096 && blockSize != 8192 && blockSize != 16384 {
+		return nil, types.New(types.ErrInvalidConfig, "NewWAL", fmt.Errorf("invalid block size %d", blockSize))
+	}
+
 	// Create the first segment (ID=0)
-	seg, err := NewSegment(dir, 0, blockSize, blocksPerSegment)
+	seg, err := NewSegment(dir, 0, blockSize, blocksPerSegment, blockManager)
 	if err != nil {
 		return nil, types.New(types.ErrWAL, "NewWAL", err)
 	}
 
 	// Return WAL instance with the first segment active
 	return &WAL{
-		Dir:              dir,
-		BlockSize:        blockSize,
-		BlocksPerSegment: blocksPerSegment,
-		Segments:         []*Segment{seg},
-		ActiveSeg:        seg,
+		dir:              dir,
+		blockSize:        blockSize,
+		blocksPerSegment: blocksPerSegment,
+		segments:         []*Segment{seg},
+		activeSeg:        seg,
+		blockManager:     blockManager,
 	}, nil
 }
 
-// Append adds a new record to the WAL
-func (w *WAL) Append(rec *Record) error {
+// OpenWAL opens an existing WAL from disk
+func OpenWAL(dir string, blockSize uint64, blocksPerSegment uint64, blockManager engine.BlockManager) (*WAL, error) {
+	// Validate block size
+	if blockSize != 4096 && blockSize != 8192 && blockSize != 16384 {
+		return nil, types.New(types.ErrInvalidConfig, "OpenWAL", fmt.Errorf("invalid block size %d", blockSize))
+	}
+
+	// Read directory to find existing segments
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		// If directory doesn't exist, create new WAL
+		return NewWAL(dir, blockSize, blocksPerSegment, blockManager)
+	}
+
+	var segments []*Segment
+	segmentID := 0
+
+	// Load existing segments
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+
+		path := fmt.Sprintf("%s/%s", dir, entry.Name())
+
+		// Create segment wrapper for existing file
+		seg := &Segment{
+			id:           segmentID,
+			path:         path,
+			blockSize:    blockSize,
+			maxBlocks:    blocksPerSegment,
+			curBlocks:    0, // Will be determined by reading
+			maxLSN:       0,
+			persisted:    true,
+			blockManager: blockManager,
+		}
+
+		// Determine how many blocks are used in this segment
+		fileInfo, err := os.Stat(path)
+		if err != nil {
+			return nil, types.New(types.ErrWAL, "OpenWAL.Stat", err)
+		}
+		seg.curBlocks = uint64(fileInfo.Size()) / blockSize
+
+		segments = append(segments, seg)
+		segmentID++
+	}
+
+	// If no segments found, create a new one
+	if len(segments) == 0 {
+		return NewWAL(dir, blockSize, blocksPerSegment, blockManager)
+	}
+
+	// Set the last segment as active
+	activeSeg := segments[len(segments)-1]
+
+	// If the last segment is full, create a new one
+	if activeSeg.curBlocks >= activeSeg.maxBlocks {
+		newSeg, err := NewSegment(dir, len(segments), blockSize, blocksPerSegment, blockManager)
+		if err != nil {
+			return nil, types.New(types.ErrWAL, "OpenWAL.NewSegment", err)
+		}
+		segments = append(segments, newSeg)
+		activeSeg = newSeg
+	}
+
+	return &WAL{
+		dir:              dir,
+		blockSize:        blockSize,
+		blocksPerSegment: blocksPerSegment,
+		segments:         segments,
+		activeSeg:        activeSeg,
+		blockManager:     blockManager,
+	}, nil
+}
+
+// Append adds a new record to the WAL (implements engine.WAL interface)
+func (w *WAL) Append(record types.Record) error {
 	// Check if the current segment is full
-	if w.ActiveSeg.CurBlocks >= w.ActiveSeg.MaxBlocks {
+	if w.activeSeg.curBlocks >= w.activeSeg.maxBlocks {
 		// Create a new segment
-		newSeg, err := NewSegment(w.Dir, len(w.Segments), w.BlockSize, w.BlocksPerSegment)
+		newSeg, err := NewSegment(w.dir, len(w.segments), w.blockSize, w.blocksPerSegment, w.blockManager)
 		if err != nil {
 			return types.New(types.ErrWAL, "Append", err)
 		}
-		w.Segments = append(w.Segments, newSeg)
-		w.ActiveSeg = newSeg
+		w.segments = append(w.segments, newSeg)
+		w.activeSeg = newSeg
 	}
 
-	// Encode the record into bytes
-	data, err := rec.Encode()
-	if err != nil {
-		return types.New(types.ErrWAL, "Append.Encode", err)
+	// Create internal Record from types.Record
+	rec := &Record{
+		Key:       record.Key,
+		Value:     record.Value,
+		Tombstone: record.Tombstone,
+		Timestamp: time.Unix(0, record.Timestamp), // Convert int64 nanoseconds to time.Time
 	}
 
-	// Write the bytes to the active segment
-	if err := w.ActiveSeg.WriteRaw(data); err != nil {
-		return types.New(types.ErrWAL, "Append.WriteRaw", err)
+	// Write the record to the active segment
+	if err := w.activeSeg.WriteRecord(rec); err != nil {
+		return types.New(types.ErrWAL, "Append.WriteRecord", err)
 	}
 
 	return nil
 }
 
-// Replay reads all records from all WAL segments in order
-func (w *WAL) Replay() ([]*Record, error) {
-	var records []*Record
+// Replay reads all records from all WAL segments in order (implements engine.WAL interface)
+func (w *WAL) Replay() ([]types.Record, error) {
+	var records []types.Record
 
-	for i := range w.Segments {
-		offset := int64(0)
-		for {
+	for i := range w.segments {
+		blockIdx := uint64(0)
+		for blockIdx < w.segments[i].curBlocks {
 			// Read the next record from the segment
-			rec, nextOffset, err := w.ReadNext(i, offset)
+			rec, blocksRead, err := w.segments[i].ReadRecord(blockIdx)
 			if err != nil {
-				// End of segment or serious error, stop reading
+				// If we hit an error, skip to next segment
 				break
 			}
-			records = append(records, rec)
-			offset = nextOffset
+
+			// Convert internal Record to types.Record
+			records = append(records, types.Record{
+				Key:       rec.Key,
+				Value:     rec.Value,
+				Tombstone: rec.Tombstone,
+				Timestamp: rec.Timestamp.UnixNano(), // Convert time.Time to int64 nanoseconds
+			})
+
+			blockIdx += blocksRead
 		}
 	}
 
 	return records, nil
 }
 
-// Truncate removes WAL segments up to a specified LSN
+// Truncate removes WAL segments up to a specified LSN (implements engine.WAL interface)
 func (w *WAL) Truncate(uptoLSN uint64) error {
 	var newSegs []*Segment
 
-	for _, seg := range w.Segments {
+	for _, seg := range w.segments {
 		// Only delete segments that are persisted and have MaxLSN <= uptoLSN
-		if seg.Persisted && seg.MaxLSN <= uptoLSN {
-			if err := os.Remove(seg.Path); err != nil {
+		if seg.persisted && seg.maxLSN <= uptoLSN {
+			if err := os.Remove(seg.path); err != nil {
 				return types.New(types.ErrWAL, "Truncate", err)
 			}
 		} else {
@@ -101,37 +197,70 @@ func (w *WAL) Truncate(uptoLSN uint64) error {
 		}
 	}
 
-	w.Segments = newSegs
+	w.segments = newSegs
 
 	// Update active segment to the last remaining one
 	if len(newSegs) > 0 {
-		w.ActiveSeg = newSegs[len(newSegs)-1]
+		w.activeSeg = newSegs[len(newSegs)-1]
+	} else {
+		// If all segments are removed, create a new one
+		seg, err := NewSegment(w.dir, 0, w.blockSize, w.blocksPerSegment, w.blockManager)
+		if err != nil {
+			return types.New(types.ErrWAL, "Truncate.NewSegment", err)
+		}
+		w.segments = []*Segment{seg}
+		w.activeSeg = seg
 	}
 
 	return nil
 }
 
-// ReadNext reads the next record from a given segment at a given offset
-func (w *WAL) ReadNext(segIdx int, offset int64) (*Record, int64, error) {
-	// Validate segment index
-	if segIdx >= len(w.Segments) {
-		return nil, offset, types.New(types.ErrWAL, "ReadNext", fmt.Errorf("segment %d does not exist", segIdx))
+// Close closes all segments and their files
+func (w *WAL) Close() error {
+	for _, seg := range w.segments {
+		if err := seg.Close(); err != nil {
+			return err
+		}
 	}
+	return nil
+}
 
-	seg := w.Segments[segIdx]
+// GetSegments returns the list of segments (for inspection)
+func (w *WAL) GetSegments() []*Segment {
+	return w.segments
+}
 
-	// Read a block of data at the current offset
-	data, err := seg.ReadRaw(offset)
-	if err != nil {
-		return nil, offset, types.New(types.ErrWAL, "ReadNext.ReadRaw", err)
+// GetSegmentInfo returns information about a specific segment
+type SegmentInfo struct {
+	ID        int
+	CurBlocks uint64
+	MaxBlocks uint64
+	MaxLSN    uint64
+	Persisted bool
+}
+
+func (w *WAL) GetSegmentInfo(idx int) SegmentInfo {
+	if idx < 0 || idx >= len(w.segments) {
+		return SegmentInfo{}
 	}
-
-	// Decode the data into a Record
-	rec, err := Decode(data)
-	if err != nil {
-		return nil, offset, types.New(types.ErrCorruptedData, "ReadNext.Decode", err)
+	seg := w.segments[idx]
+	return SegmentInfo{
+		ID:        seg.id,
+		CurBlocks: seg.curBlocks,
+		MaxBlocks: seg.maxBlocks,
+		MaxLSN:    seg.maxLSN,
+		Persisted: seg.persisted,
 	}
+}
 
-	// Return the record and the offset of the next block
-	return rec, offset + int64(seg.BlockSize), nil
+func (w *WAL) SegmentCount() int {
+	return len(w.segments)
+}
+
+// MarkSegmentPersisted marks a segment as persisted (ready for truncation)
+func (w *WAL) MarkSegmentPersisted(idx int) error {
+	if idx < 0 || idx >= len(w.segments) {
+		return types.New(types.ErrWAL, "MarkSegmentPersisted", fmt.Errorf("invalid segment index %d", idx))
+	}
+	return w.segments[idx].Sync()
 }
