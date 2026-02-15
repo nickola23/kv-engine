@@ -1,16 +1,19 @@
 package cache
 
-import (
-	"KVengine-NASP/internal/engine"
-)
-
 type lruCache struct {
 	maxEntries int
 	lru        *lruList
 	entries    map[string]*lruEntry
 }
 
-func NewLRUCache(maxEntries int) engine.Cache {
+type Cache interface {
+	Get(key string) ([]byte, bool)
+	Put(key string, value []byte)
+	Delete(key string)
+	Clear()
+}
+
+func NewLRUCache(maxEntries int) Cache {
 	if maxEntries <= 0 {
 		maxEntries = 1000 // Default max entries
 	}

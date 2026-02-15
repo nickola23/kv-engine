@@ -98,8 +98,8 @@ type BackupManager interface {
 }
 
 type ProbabilisticStore interface {
-	Create(name string, params map[string]int) error
-	Delete(name string) error
-	Add(name string, data []byte) error
-	Query(name string, data []byte) (uint64, error)
+	Create(name string, params map[string]int) ([]byte, error)
+	Add(st uint8, payload []byte) []byte
+	Delete(st uint8) []byte
+	Query(records []types.Record, data []byte) (uint64, error)
 }
