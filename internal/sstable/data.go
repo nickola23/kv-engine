@@ -5,9 +5,7 @@ import (
 	"KVengine-NASP/internal/sstable/encoding"
 	"KVengine-NASP/pkg/types"
 	"bytes"
-	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 )
 
 type DataWriter struct {
@@ -33,29 +31,6 @@ func NewDataWriter(path string, blockSizeKB int, blockMgr *block.FileBlockManage
 }
 
 func (w *DataWriter) Write(rec types.Record) (int64, error) {
-	// Build record without CRC
-	var recordBuf bytes.Buffer
-
-	// Tombstone
-	if rec.Tombstone {
-		recordBuf.WriteByte(1)
-	} else {
-		recordBuf.WriteByte(0)
-	}
-
-	// Timestamp, TTL, Key, Value...
-	encoding.EncodeUvarint(&recordBuf, uint64(rec.Timestamp))
-	encoding.EncodeUvarint(&recordBuf, uint64(rec.TTL))
-	// ... rest of the record
-
-	// ✅ COMPUTE CRC over the record
-	crc := crc32.ChecksumIEEE(recordBuf.Bytes())
-
-	// ✅ WRITE CRC first
-	binary.Write(&w.buffer, binary.LittleEndian, crc)
-
-	// Then write the actual record
-	w.buffer.Write(recordBuf.Bytes())
 	// Record block offset (in bytes, not block ID)
 	offset := int64(w.currentBlock) * int64(w.blockSize)
 

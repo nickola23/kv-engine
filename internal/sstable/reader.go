@@ -59,9 +59,8 @@ func (r *SSTableReader) GetBloomFilter() (*BloomFilter, error) {
 		path = r.basePath + ".sst.filter_section"
 	}
 
-	// Need to know the size - this is simplified
-	// In production, store bloom filter size in metadata
-	return ReadBloomFilterViaBlockManager(path, 7, 10000, r.blockMgr)
+	// Size is now read from the file header
+	return ReadBloomFilterViaBlockManager(path, 7, r.blockMgr)
 }
 
 // GetMerkleTree loads the merkle tree

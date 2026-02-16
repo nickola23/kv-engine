@@ -102,12 +102,20 @@ func (t *Tree) Insert(table interface {
 		li = 0
 	}
 
+	singleFile := t.cfg.SSTable.SingleFile
+	var dataSuffix string
+	if singleFile {
+		dataSuffix = ".sst.data_section"
+	} else {
+		dataSuffix = ".data"
+	}
+
 	var sizeB int64
-	if info, err := os.Stat(table.Path() + ".data"); err == nil {
+	if info, err := os.Stat(table.Path() + dataSuffix); err == nil {
 		sizeB = info.Size()
 	}
 
-	h := newHandle(li, table.Path(), table.MinKey(), table.MaxKey(), sizeB)
+	h := newHandle(li, table.Path(), table.MinKey(), table.MaxKey(), sizeB, singleFile)
 	t.levels[li].add(h)
 	return nil
 }
@@ -202,19 +210,27 @@ func (t *Tree) collectMerged(scanFn func(*Handle) ([]types.Record, error)) ([]ty
 }
 
 // nextPath generates a unique file-path prefix for a new SSTable on level li.
-// Format: <SSTableDir>/L<li>_<timestamp>_<counter>
+// Format: <SSTableDir>/sstable_<li>_<timestamp>_<counter>
+// Matches the sstable_<level>_<timestamp> pattern that loadFromDisk parses,
+// so both flush-produced and compaction-produced SSTables are reloaded correctly.
 func (t *Tree) nextPath(li int) string {
 	t.counter++
 	id := t.counter
 	ts := time.Now().UnixNano()
 	dir := t.cfg.Paths.SSTableDir
 	_ = os.MkdirAll(dir, 0755)
-	return filepath.Join(dir, fmt.Sprintf("L%d_%d_%d", li, ts, id))
+	return filepath.Join(dir, fmt.Sprintf("sstable_%d_%d_%d", li, ts, id))
 }
 
-// loadFromDisk scans SSTableDir for .data files and registers their handles
-// so the tree reflects persisted state after a restart.
-// The level is encoded in the file name as "L<n>_…".
+// loadFromDisk scans SSTableDir for SSTable data files and registers their
+// handles so the tree reflects persisted state after a restart.
+//
+// File naming from sstable.Flush:
+//   SingleFile=true  -> basePath + ".sst.data_section" (sentinel)
+//   SingleFile=false -> basePath + ".data"             (sentinel)
+//
+// basePath format: "sstable_<level>_<timestamp>"
+// Level is the first numeric segment after the first underscore.
 func (t *Tree) loadFromDisk() error {
 	dir := t.cfg.Paths.SSTableDir
 	entries, err := os.ReadDir(dir)
@@ -226,27 +242,47 @@ func (t *Tree) loadFromDisk() error {
 			fmt.Errorf("read SSTable dir %s: %w", dir, err))
 	}
 
+	singleFile := t.cfg.SSTable.SingleFile
+
+	// Choose the sentinel suffix that identifies one SSTable on disk.
+	var sentinel string
+	if singleFile {
+		sentinel = ".sst.data_section"
+	} else {
+		sentinel = ".data"
+	}
+
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".data") {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), sentinel) {
 			continue
 		}
-		base := strings.TrimSuffix(e.Name(), ".data")
+
+		// base = e.g. "sstable_1_1771267826870877100.sst" (singleFile)
+		//          or "sstable_1_1771267826870877100"      (multiFile)
+		base := strings.TrimSuffix(e.Name(), sentinel)
 		fullPath := filepath.Join(dir, base)
 
+		// Parse level from "sstable_<level>_<timestamp>[.sst]"
+		// Split on "_", second token is the level number.
 		li := 0
-		if len(base) > 1 && base[0] == 'L' {
-			fmt.Sscanf(base[1:], "%d", &li)
+		parts := strings.SplitN(base, "_", 3)
+		if len(parts) >= 2 {
+			fmt.Sscanf(parts[1], "%d", &li)
 		}
 		if li < 0 || li >= len(t.levels) {
 			li = 0
 		}
 
-		min, max := indexKeyRange(t.bm, fullPath+".index")
+		// Build a temporary handle just to get the correct index path.
+		tmp := newHandle(li, fullPath, "", "", 0, singleFile)
+		min, max := indexKeyRange(t.bm, tmp.IndexPath())
+
 		var sizeB int64
-		if info, err := os.Stat(fullPath + ".data"); err == nil {
+		if info, err := os.Stat(tmp.DataPath()); err == nil {
 			sizeB = info.Size()
 		}
-		t.levels[li].add(newHandle(li, fullPath, min, max, sizeB))
+
+		t.levels[li].add(newHandle(li, fullPath, min, max, sizeB, singleFile))
 	}
 	return nil
 }

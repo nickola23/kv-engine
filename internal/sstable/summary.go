@@ -220,6 +220,11 @@ func (r *SummaryReader) Read() (SummaryEntry, error) {
 	if err != nil {
 		return SummaryEntry{}, err
 	}
+	
+	// Zero-length keys indicate padding (valid keys must be non-empty)
+	if keyLen == 0 {
+		return SummaryEntry{}, fmt.Errorf("EOF")
+	}
 
 	// Read key
 	keyBytes := make([]byte, keyLen)
