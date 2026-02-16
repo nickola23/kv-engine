@@ -50,13 +50,21 @@ func (bm *FileBlockManager) ReadBlock(path string, block BlockID) ([]byte, error
 	defer file.Close()
 
 	buf := make([]byte, bm.blockSize)
-	_, err = file.ReadAt(buf, bm.blockOffset(block))
+	n, err := file.ReadAt(buf, bm.blockOffset(block))
 	if err != nil {
-		return nil, types.New(
-			types.ErrIO,
-			"block.ReadBlock.read",
-			err,
-		)
+		// A short read at the last block of the file is normal — the file may
+		// not be a multiple of blockSize. Return the bytes we did read (zero-
+		// padded to blockSize by the make above) instead of an error.
+		// Only return an error for a truly missing block (offset past EOF).
+		if n == 0 {
+			return nil, types.New(
+				types.ErrIO,
+				"block.ReadBlock.read",
+				err,
+			)
+		}
+		// n > 0: partial read — the buf is already zero-padded for the rest,
+		// which is correct since writers also zero-pad unused space.
 	}
 
 	bm.cache.Put(path, block, buf)

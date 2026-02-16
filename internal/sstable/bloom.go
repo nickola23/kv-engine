@@ -3,6 +3,7 @@ package sstable
 import (
 	"KVengine-NASP/internal/block"
 	"encoding/binary"
+	"fmt"
 	"hash/fnv"
 	"os"
 )
@@ -10,6 +11,10 @@ import (
 type BloomFilter struct {
 	bitset []byte
 	k      int
+}
+
+func (b *BloomFilter) Bitset() []byte {
+	return b.bitset
 }
 
 func NewBloomFilter(size int, k int) *BloomFilter {
@@ -68,17 +73,24 @@ func (b *BloomFilter) WriteToFile(path string) error {
 }
 
 func (b *BloomFilter) WriteToFileViaBlockManager(path string, blockMgr *block.FileBlockManager) error {
-	// Write bitset in blocks
+	// Prepend the bitset size as an 8-byte header so we can read it back correctly
+	sizeHeader := make([]byte, 8)
+	binary.LittleEndian.PutUint64(sizeHeader, uint64(len(b.bitset)))
+	
+	// Combine header + bitset
+	data := append(sizeHeader, b.bitset...)
+	
+	// Write data in blocks
 	blockSize := int(blockMgr.BlockSize())
 	blockID := block.BlockID(0)
 
-	for offset := 0; offset < len(b.bitset); offset += blockSize {
+	for offset := 0; offset < len(data); offset += blockSize {
 		end := offset + blockSize
-		if end > len(b.bitset) {
-			end = len(b.bitset)
+		if end > len(data) {
+			end = len(data)
 		}
 
-		chunk := b.bitset[offset:end]
+		chunk := data[offset:end]
 		if err := blockMgr.WriteBlock(path, blockID, chunk); err != nil {
 			return err
 		}
@@ -99,27 +111,50 @@ func ReadBloomFilter(path string, k int) (*BloomFilter, error) {
 	}, nil
 }
 
-func ReadBloomFilterViaBlockManager(path string, k int, size int, blockMgr *block.FileBlockManager) (*BloomFilter, error) {
-	bitset := make([]byte, 0, size)
+func ReadBloomFilterViaBlockManager(path string, k int, blockMgr *block.FileBlockManager) (*BloomFilter, error) {
+	// Read first block to get the size header
+	firstBlock, err := blockMgr.ReadBlock(path, 0)
+	if err != nil {
+		return nil, err
+	}
+	
+	if len(firstBlock) < 8 {
+		return nil, fmt.Errorf("bloom filter file too small: %d bytes", len(firstBlock))
+	}
+	
+	// Read the size from the first 8 bytes
+	bitsetSize := int(binary.LittleEndian.Uint64(firstBlock[0:8]))
+	
+	// Calculate total size (header + bitset)
+	totalSize := 8 + bitsetSize
+	
+	// Read all necessary blocks
+	allData := make([]byte, 0, totalSize)
 	blockID := block.BlockID(0)
-
-	// Read all blocks
-	for len(bitset) < size {
+	
+	for len(allData) < totalSize {
 		blockData, err := blockMgr.ReadBlock(path, blockID)
 		if err != nil {
 			break
 		}
-
+		
 		// Append only what we need
-		remaining := size - len(bitset)
+		remaining := totalSize - len(allData)
 		if len(blockData) > remaining {
 			blockData = blockData[:remaining]
 		}
-
-		bitset = append(bitset, blockData...)
+		
+		allData = append(allData, blockData...)
 		blockID++
 	}
-
+	
+	if len(allData) < totalSize {
+		return nil, fmt.Errorf("incomplete bloom filter read: got %d bytes, expected %d", len(allData), totalSize)
+	}
+	
+	// Extract the bitset (skip the 8-byte header)
+	bitset := allData[8:totalSize]
+	
 	return &BloomFilter{
 		bitset: bitset,
 		k:      k,

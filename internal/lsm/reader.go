@@ -172,7 +172,7 @@ func decompressBlock(compressed []byte) ([]byte, error) {
 // decodeBlock decodes all records from one decompressed SSTable block.
 // Format: uvarint(count) | record* where each record is:
 //
-//	byte(tombstone) | delta_key | uvarint(value_len) | value_bytes
+//	byte(tombstone) | uvarint(timestamp) | uvarint(ttl) | delta_key | uvarint(value_len) | value_bytes
 func decodeBlock(data []byte) ([]types.Record, error) {
 	r := bytes.NewReader(data)
 
@@ -185,28 +185,49 @@ func decodeBlock(data []byte) ([]types.Record, error) {
 	prevKey := ""
 
 	for i := uint64(0); i < count; i++ {
+		// Read tombstone
 		tb, err := r.ReadByte()
 		if err != nil {
 			return nil, err
 		}
+		
+		// Read timestamp
+		timestamp, err := encoding.DecodeUvarint(r)
+		if err != nil {
+			return nil, err
+		}
+		
+		// Read TTL
+		ttl, err := encoding.DecodeUvarint(r)
+		if err != nil {
+			return nil, err
+		}
+		
+		// Read delta-encoded key
 		key, err := encoding.DecodeDelta(r, prevKey)
 		if err != nil {
 			return nil, err
 		}
 		prevKey = key
 
+		// Read value length
 		valueLen, err := encoding.DecodeUvarint(r)
 		if err != nil {
 			return nil, err
 		}
+		
+		// Read value
 		value := make([]byte, valueLen)
 		if _, err := io.ReadFull(r, value); err != nil {
 			return nil, err
 		}
+		
 		records = append(records, types.Record{
 			Key:       key,
 			Value:     value,
 			Tombstone: tb == 1,
+			Timestamp: int64(timestamp),
+			TTL:       int64(ttl),
 		})
 	}
 	return records, nil
@@ -222,16 +243,29 @@ func readAllRecords(bm *block.FileBlockManager, dataPath string, blockSize int) 
 // searchTable searches for key in a single SSTable.
 // Read path: Bloom Filter → Index (via sstable.IndexReader) → Data (via BlockManager).
 func searchTable(bm *block.FileBlockManager, blockSize int, h *Handle, key string) (types.Record, bool, error) {
+	fmt.Printf("[searchTable] path=%q key=%q singleFile=%v\n", h.path, key, h.singleFile)
+	
 	// 1. Bloom filter — skip if key is definitely absent.
-	bloom, err := sstable.ReadBloomFilter(h.path+".filter", 7)
-	if err == nil && !bloom.MightContain(key) {
-		return types.Record{}, false, nil
+	// The bloom filter now stores its size as an 8-byte header, so we don't need to calculate it!
+	filterPath := h.FilterPath()
+	bloom, err := sstable.ReadBloomFilterViaBlockManager(filterPath, 7, bm)
+	if err != nil {
+		fmt.Printf("[searchTable] bloom read ERROR: %v, skipping bloom check\n", err)
+	} else {
+		fmt.Printf("[searchTable] bloom filter loaded, bitset size: %d bytes\n", len(bloom.Bitset()))
+		if !bloom.MightContain(key) {
+			fmt.Printf("[searchTable] bloom says NOT present\n")
+			return types.Record{}, false, nil
+		} else {
+			fmt.Printf("[searchTable] bloom says MAYBE present\n")
+		}
 	}
 
 	// 2. Index scan — find the best data-file offset for key.
 	//    sstable.IndexReader reads one entry at a time (sequential, not all-in-memory).
-	ir, err := sstable.NewIndexReader(h.path+".index", bm)
+	ir, err := sstable.NewIndexReader(h.IndexPath(), bm)
 	if err != nil {
+		fmt.Printf("[searchTable] index open ERROR: %v\n", err)
 		return types.Record{}, false, nil // no index = can't search
 	}
 	defer ir.Close()
@@ -240,8 +274,10 @@ func searchTable(bm *block.FileBlockManager, blockSize int, h *Handle, key strin
 	for {
 		entry, err := ir.Read()
 		if err != nil {
-			break // EOF
+			fmt.Printf("[searchTable] index scan complete, dataOffset=%d\n", dataOffset)
+			break // EOF or padding detected
 		}
+		fmt.Printf("[searchTable] index entry key=%q offset=%d\n", entry.Key, entry.Offset)
 		if entry.Key <= key {
 			dataOffset = entry.Offset
 		}
@@ -250,6 +286,7 @@ func searchTable(bm *block.FileBlockManager, blockSize int, h *Handle, key strin
 		}
 	}
 	if dataOffset < 0 {
+		fmt.Printf("[searchTable] no index entry for key, not found\n")
 		return types.Record{}, false, nil
 	}
 
@@ -257,7 +294,7 @@ func searchTable(bm *block.FileBlockManager, blockSize int, h *Handle, key strin
 	//    dataOffset points to the start of a disk-block-aligned position in the file.
 	//    We begin reading from the disk block that contains dataOffset.
 	startDiskBlock := uint64(dataOffset) / uint64(blockSize)
-	dr := newDataBlockReader(bm, h.path+".data", blockSize)
+	dr := newDataBlockReader(bm, h.DataPath(), blockSize)
 	dr.diskBlock = startDiskBlock
 
 	for {
@@ -293,7 +330,7 @@ func prefixScanTable(bm *block.FileBlockManager, blockSize int, h *Handle, prefi
 	if h.maxKey != "" && h.maxKey < prefix {
 		return nil, nil
 	}
-	all, err := readAllRecords(bm, h.path+".data", blockSize)
+	all, err := readAllRecords(bm, h.DataPath(), blockSize)
 	if err != nil {
 		return nil, err
 	}
@@ -316,7 +353,7 @@ func rangeScanTable(bm *block.FileBlockManager, blockSize int, h *Handle, min, m
 	if h.minKey != "" && h.minKey > max {
 		return nil, nil
 	}
-	all, err := readAllRecords(bm, h.path+".data", blockSize)
+	all, err := readAllRecords(bm, h.DataPath(), blockSize)
 	if err != nil {
 		return nil, err
 	}
@@ -335,8 +372,33 @@ func rangeScanTable(bm *block.FileBlockManager, blockSize int, h *Handle, min, m
 
 // ─── Index key range (used on restart to recover min/max from index file) ────
 
+// countIndexEntries returns the total number of entries in an index file.
+// This is used to determine the correct bloom filter size.
+func countIndexEntries(bm *block.FileBlockManager, indexPath string) (int, error) {
+	ir, err := sstable.NewIndexReader(indexPath, bm)
+	if err != nil {
+		return 0, err
+	}
+	defer ir.Close()
+
+	count := 0
+	for {
+		entry, err := ir.Read()
+		if err != nil {
+			break
+		}
+		// Stop if we hit padding (zero-length keys are invalid)
+		if entry.Key == "" {
+			break
+		}
+		count++
+	}
+	return count, nil
+}
+
 // indexKeyRange returns the first and last key in an index file.
 // Uses sstable.IndexReader which reads one entry at a time.
+// The caller must pass the correct full index path (use h.IndexPath()).
 func indexKeyRange(bm *block.FileBlockManager, indexPath string) (min, max string) {
 	ir, err := sstable.NewIndexReader(indexPath, bm)
 	if err != nil {

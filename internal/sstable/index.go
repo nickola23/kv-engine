@@ -117,6 +117,12 @@ func (r *IndexReader) Read() (IndexEntry, error) {
 	if err != nil {
 		return IndexEntry{}, err
 	}
+	
+	// Zero-length keys indicate padding (valid keys must be non-empty)
+	// When we hit padding zeros, DecodeUvarint returns 0
+	if keyLen == 0 {
+		return IndexEntry{}, fmt.Errorf("EOF")
+	}
 
 	// Read key
 	keyBytes := make([]byte, keyLen)

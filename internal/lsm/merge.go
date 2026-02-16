@@ -22,7 +22,7 @@ func mergeTables(bm *block.FileBlockManager, blockSize int, tables []*Handle, is
 	all := make([]types.Record, 0, 256)
 
 	for _, h := range tables {
-		recs, err := readAllRecords(bm, h.path+".data", blockSize)
+		recs, err := readAllRecords(bm, h.DataPath(), blockSize)
 		if err != nil {
 			return nil, err
 		}
