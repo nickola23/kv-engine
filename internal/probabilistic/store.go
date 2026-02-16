@@ -118,6 +118,7 @@ func (p *ProbabilisticStore) Delete(st uint8) []byte {
 
 // Query from ordered records.
 // Engine must pass ALL records for structure.
+// FIXED: Now properly unwraps records before passing to individual stores
 func (p *ProbabilisticStore) Query(records []types.Record, data []byte) (uint64, error) {
 
 	if len(records) == 0 {
@@ -129,18 +130,36 @@ func (p *ProbabilisticStore) Query(records []types.Record, data []byte) (uint64,
 		return 0, err
 	}
 
+	// Strip the structType byte from all records before passing to individual stores
+	// The wrapped format is: 		structType(1B) | op(1B) | payloadLen(8B) | payload
+	// Individual stores expect: 	op(1B) | payloadLen(8B) | payload
+	unwrappedRecords := make([]types.Record, len(records))
+	for i, r := range records {
+		if len(r.Value) < 1 {
+			return 0, types.New(types.ErrCorruptedData, "prob.query",
+				fmt.Errorf("record value too short at index %d", i))
+		}
+		unwrappedRecords[i] = types.Record{
+			Key:       r.Key,
+			Value:     r.Value[1:],
+			Timestamp: r.Timestamp,
+			Tombstone: r.Tombstone,
+			TTL:       r.TTL,
+		}
+	}
+
 	switch st {
 	case typeBloom:
-		return p.bloom.QueryFromWrapped(records, data)
+		return p.bloom.QueryFromWrapped(unwrappedRecords, data)
 
 	case typeCMS:
-		return p.cms.QueryFromWrapped(records, data)
+		return p.cms.QueryFromWrapped(unwrappedRecords, data)
 
 	case typeHLL:
-		return p.hll.QueryFromWrapped(records, data)
+		return p.hll.QueryFromWrapped(unwrappedRecords, data)
 
 	case typeSimHash:
-		return p.simhash.QueryFromWrapped(records, data)
+		return p.simhash.QueryFromWrapped(unwrappedRecords, data)
 	}
 
 	return 0, types.New(types.ErrInternal, "prob.query", fmt.Errorf("unknown structure type"))
@@ -181,6 +200,8 @@ func (p *ProbabilisticStore) CompactionSnapshot(records []types.Record) ([]types
 			Key:       r.Key,
 			Value:     r.Value[1:],
 			Timestamp: r.Timestamp,
+			Tombstone: r.Tombstone,
+			TTL:       r.TTL,
 		}
 	}
 
@@ -192,7 +213,7 @@ func (p *ProbabilisticStore) CompactionSnapshot(records []types.Record) ([]types
 	case typeBloom:
 		bf, err := p.bloom.Reconstruct(inner)
 		if err != nil {
-			// Structure was deleted or never properly created — drop all records.
+			// Structure was deleted or never properly created – drop all records.
 			return nil, nil
 		}
 		// Re-wrap: structType(1B) + encodeOp(opSnap, serialized)
@@ -232,6 +253,8 @@ func (p *ProbabilisticStore) CompactionSnapshot(records []types.Record) ([]types
 		Key:       records[0].Key,
 		Value:     snapshotValue,
 		Timestamp: newestTs,
+		Tombstone: false,
+		TTL:       0,
 	}
 	return []types.Record{snap}, nil
 }
@@ -245,4 +268,44 @@ func IsProbabilisticValue(value []byte) bool {
 	}
 	st := value[0]
 	return st >= 1 && st <= 4
+}
+
+func (p *ProbabilisticStore) BuildMetaPayload(st uint8, params map[string]int) ([]byte, error) {
+	var payload []byte
+
+	switch StructureType(st) {
+	case typeBloom:
+		var err error
+		payload, err = p.bloom.BuildCreatePayload(params)
+		if err != nil {
+			return nil, err
+		}
+	case typeCMS:
+		var err error
+		payload, err = p.cms.BuildCreatePayload(params)
+		if err != nil {
+			return nil, err
+		}
+	case typeHLL:
+		var err error
+		payload, err = p.hll.BuildCreatePayload(params)
+		if err != nil {
+			return nil, err
+		}
+	case typeSimHash:
+		var err error
+		payload, err = p.simhash.BuildCreatePayload(params)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, types.New(types.ErrInvalidConfig, "prob.buildMeta", fmt.Errorf("unknown type"))
+	}
+
+	out := make([]byte, 1+8+len(payload))
+	out[0] = byte(st)
+	binary.LittleEndian.PutUint64(out[1:9], uint64(len(payload)))
+	copy(out[9:], payload)
+
+	return out, nil
 }

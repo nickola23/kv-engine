@@ -62,8 +62,19 @@ func main() {
 				return
 			}
 			
-			// Just print the error message as-is
-			fmt.Printf("Error: %v\n", err)
+			if engineErr, ok := err.(*types.EngineError); ok {
+				fmt.Printf("--- Engine Error Details ---\n")
+				fmt.Printf("Code:       %v\n", engineErr.Code)
+				fmt.Printf("Operation: %s\n", engineErr.Op)
+				if engineErr.Err != nil {
+					fmt.Printf("Original Error: %v\n", engineErr.Err)
+				} else {
+					fmt.Printf("Original Error: <nil>\n")
+				}
+			} else {
+				// U slučaju da je bačena neka obična greška koja nije EngineError
+				fmt.Printf("Unknown error: %v\n", err)
+			}
 		}
 		fmt.Println()
 	}

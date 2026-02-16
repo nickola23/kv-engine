@@ -109,6 +109,7 @@ func (s *BloomStore) Reconstruct(records []types.Record) (*BloomFilter, error) {
 
 	for _, r := range records {
 		op, payload, err := decodeOp(r.Value)
+		fmt.Println("Decoded operation:", op, "payload length:", len(payload))
 		if err != nil {
 			return nil, err
 		}

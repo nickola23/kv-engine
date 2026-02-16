@@ -3,10 +3,10 @@ package engine
 
 import (
 	"KVengine-NASP/pkg/types"
+	"encoding/binary"
 	"fmt"
 )
 
-// CreateProbabilisticStructure creates a new probabilistic structure
 func (e *KVEngine) CreateProbabilisticStructure(name string, params map[string]int) error {
 	if e.closed {
 		return types.New(types.ErrInternal, "CreateProbStructure", fmt.Errorf("engine is closed"))
@@ -16,13 +16,29 @@ func (e *KVEngine) CreateProbabilisticStructure(name string, params map[string]i
 		return types.New(types.ErrInternal, "CreateProbStructure", fmt.Errorf("probabilistic store not initialized"))
 	}
 
-	opBytes, err := e.probabilisticStore.Create(name, params)
+	t, ok := params["type"]
+	if !ok {
+		return types.New(types.ErrInvalidConfig, "CreateProbStructure", fmt.Errorf("missing type"))
+	}
+
+	createOp, err := e.probabilisticStore.Create(name, params)
 	if err != nil {
 		return err
 	}
 
-	key := fmt.Sprintf("prob:%s", name)
-	return e.Put(key, opBytes)
+	metaPayload, err := e.probabilisticStore.BuildMetaPayload(uint8(t), params)
+	if err != nil {
+		return err
+	}
+
+	metaKey := fmt.Sprintf("probmeta:%s", name)
+	dataKey := fmt.Sprintf("prob:%s", name)
+
+	if err := e.Put(metaKey, metaPayload); err != nil {
+		return err
+	}
+
+	return e.Put(dataKey, createOp)
 }
 
 // AddToProbabilisticStructure adds data to a probabilistic structure
@@ -46,13 +62,12 @@ func (e *KVEngine) AddToProbabilisticStructure(name string, data []byte) error {
 		return types.New(types.ErrKeyNotFound, "AddToProbStructure", fmt.Errorf("structure %s not found", name))
 	}
 
-	st, err := e.extractStructureType(records[0].Value)
+	st, _, err := e.getProbMeta(name)
 	if err != nil {
-		return types.New(types.ErrCorruptedData, "AddToProbStructure", err)
+		return err
 	}
 
 	addOp := e.probabilisticStore.Add(st, data)
-
 	return e.Put(key, addOp)
 }
 
@@ -77,7 +92,7 @@ func (e *KVEngine) QueryProbabilisticStructure(name string, data []byte) (uint64
 		return 0, types.New(types.ErrKeyNotFound, "QueryProbStructure", fmt.Errorf("structure %s not found", name))
 	}
 
-	return e.probabilisticStore.Query(records, data)
+	return e.probabilisticStore.Query(records, data) 
 }
 
 // DeleteProbabilisticStructure deletes a probabilistic structure
@@ -101,12 +116,18 @@ func (e *KVEngine) DeleteProbabilisticStructure(name string) error {
 		return types.New(types.ErrKeyNotFound, "DeleteProbStructure", fmt.Errorf("structure %s not found", name))
 	}
 
-	st, err := e.extractStructureType(records[0].Value)
+	st, _, err := e.getProbMeta(name)
 	if err != nil {
-		return types.New(types.ErrCorruptedData, "DeleteProbStructure", err)
+		return err
 	}
 
 	deleteOp := e.probabilisticStore.Delete(st)
+
+	metaKey := fmt.Sprintf("probmeta:%s", name)
+
+	if err := e.Delete(metaKey); err != nil {
+		return err
+	}
 
 	return e.Put(key, deleteOp)
 }
@@ -135,6 +156,7 @@ func (e *KVEngine) getAllRecordsForKey(key string) ([]types.Record, error) {
 		}
 	}
 
+
 	if len(allRecords) == 0 {
 		return nil, types.New(types.ErrKeyNotFound, "getAllRecordsForKey", nil)
 	}
@@ -155,9 +177,24 @@ func (e *KVEngine) sortRecordsByTimestamp(records []types.Record) {
 	}
 }
 
-func (e *KVEngine) extractStructureType(data []byte) (uint8, error) {
-	if len(data) < 10 {
-		return 0, types.New(types.ErrCorruptedData, "extractStructureType", fmt.Errorf("invalid data length"))
+func (e *KVEngine) getProbMeta(name string) (uint8, []byte, error) {
+	key := fmt.Sprintf("probmeta:%s", name)
+
+	value, err := e.Get(key)
+	if err != nil {
+		return 0, nil, types.New(types.ErrKeyNotFound, "getProbMeta", err)
 	}
-	return data[0], nil
+
+	if len(value) < 9 {
+		return 0, nil, types.New(types.ErrCorruptedData, "getProbMeta", fmt.Errorf("invalid meta format"))
+	}
+
+	st := value[0]
+	length := binary.LittleEndian.Uint64(value[1:9])
+
+	if uint64(len(value[9:])) != length {
+		return 0, nil, types.New(types.ErrCorruptedData, "getProbMeta", fmt.Errorf("invalid meta payload"))
+	}
+
+	return st, value[9:], nil
 }
