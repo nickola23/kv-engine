@@ -2,6 +2,7 @@ package wal
 
 import (
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 
@@ -9,61 +10,51 @@ import (
 	"KVengine-NASP/pkg/types"
 )
 
-// RecordType defines the type of record fragment
+// RecordType defines the record fragment type (slides 13/14 of the presentation).
 type RecordType byte
 
 const (
-	RecordTypeFull   RecordType = 1 // Full record in single block
-	RecordTypeFirst  RecordType = 2 // First fragment of record
-	RecordTypeMiddle RecordType = 3 // Middle fragment of record
-	RecordTypeLast   RecordType = 4 // Last fragment of record
+	RecordTypeFull   RecordType = 1 // Entire record fits in a single block
+	RecordTypeFirst  RecordType = 2 // First record fragment
+	RecordTypeMiddle RecordType = 3 // Middle record fragment
+	RecordTypeLast   RecordType = 4 // Last record fragment
 )
 
-// Segment represents a single WAL segment
+const blockHeaderSize = uint64(4 + 2 + 1 + 4)
+
+// generates segment filename based on directory and segment ID
+func walSegmentFilename(dir string, id int) string {
+	return filepath.Join(dir, fmt.Sprintf("wal_%04d.log", id))
+}
+
+// Segment represents one WAL segment.
 type Segment struct {
-	id           int                 // Segment ID (unique identifier)
-	path         string              // Path to the segment file
-	blockSize    uint64              // Size of each block in bytes
-	maxBlocks    uint64              // Maximum number of blocks this segment can hold
-	curBlocks    uint64              // Current number of written blocks
-	maxLSN       uint64              // Largest LSN (Log Sequence Number) in this segment
-	persisted    bool                // Flag indicating whether segment has been persisted to disk
-	blockManager *block.FileBlockManager // Block manager for I/O operations
+	id           int
+	path         string
+	blockSize    uint64
+	maxBlocks    uint64
+	curBlocks    uint64
+	maxLSN       uint64
+	persisted    bool
+	blockManager *block.FileBlockManager
 }
 
-func (s *Segment) ID() int {
-	return s.id
-}
+func (s *Segment) ID() int             { return s.id }
+func (s *Segment) MaxLSN() uint64      { return s.maxLSN }
+func (s *Segment) CurBlocks() uint64   { return s.curBlocks }
+func (s *Segment) Persisted() bool     { return s.persisted }
+func (s *Segment) SetPersisted(p bool) { s.persisted = p }
 
-func (s *Segment) MaxLSN() uint64 {
-	return s.maxLSN
-}
-
-func (s *Segment) CurBlocks() uint64 {
-	return s.curBlocks
-}
-
-func (s *Segment) Persisted() bool {
-	return s.persisted
-}
-
-func (s *Segment) SetPersisted(p bool) {
-	s.persisted = p
-}
-
-// NewSegment creates a new WAL segment file on disk
+// NewSegment creates a new WAL segment file with the given ID and initializes it.
 func NewSegment(dir string, id int, blockSize uint64, maxBlocks uint64, blockManager *block.FileBlockManager) (*Segment, error) {
-	// Construct file path, e.g., "wal_dir/segment_1.log"
-	path := filepath.Join(dir, fmt.Sprintf("segment_%d.log", id))
+	path := walSegmentFilename(dir, id)
 
-	// Create the segment file
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
 		return nil, types.New(types.ErrWAL, "NewSegment", err)
 	}
-	file.Close() // Close immediately, BlockManager will handle all I/O
+	file.Close()
 
-	// Return a new Segment instance
 	return &Segment{
 		id:           id,
 		path:         path,
@@ -76,131 +67,175 @@ func NewSegment(dir string, id int, blockSize uint64, maxBlocks uint64, blockMan
 	}, nil
 }
 
-// WriteRecord encodes a Record and writes it to the segment
-// Supports block-level fragmentation for records larger than block size
+// WriteRecord writes a complete Record to the segment, handling fragmentation if necessary.
 func (s *Segment) WriteRecord(rec *Record) error {
-	// Encode the record into bytes
 	data, err := rec.Encode()
 	if err != nil {
 		return types.New(types.ErrWAL, "WriteRecord.Encode", err)
 	}
 
-	// Calculate header size (RecordType + Length)
-	headerSize := uint64(1 + 4) // 1 byte for type, 4 bytes for length
-	maxDataPerBlock := s.blockSize - headerSize
-
+	maxDataPerBlock := s.blockSize - blockHeaderSize
 	dataLen := uint64(len(data))
-	offset := uint64(0)
 
-	// Determine if record needs to be fragmented
+	var blocksNeeded uint64
 	if dataLen <= maxDataPerBlock {
-		// Full record fits in one block
-		return s.writeFragment(RecordTypeFull, data)
+		blocksNeeded = 1
+	} else {
+		blocksNeeded = (dataLen + maxDataPerBlock - 1) / maxDataPerBlock
 	}
 
-	// Fragment the record across multiple blocks
-	// Write first fragment
-	firstChunk := data[offset : offset+maxDataPerBlock]
-	if err := s.writeFragment(RecordTypeFirst, firstChunk); err != nil {
-		return err
+	if s.curBlocks+blocksNeeded > s.maxBlocks {
+		return types.New(types.ErrWAL, "WriteRecord",
+			fmt.Errorf("segment %d: nema dovoljno blokova (potrebno %d, dostupno %d)",
+				s.id, blocksNeeded, s.maxBlocks-s.curBlocks))
 	}
-	offset += maxDataPerBlock
 
-	// Write middle fragments
-	for offset+maxDataPerBlock < dataLen {
-		middleChunk := data[offset : offset+maxDataPerBlock]
-		if err := s.writeFragment(RecordTypeMiddle, middleChunk); err != nil {
+	// Writing one record or partitioning it into multiple fragments
+	offset := uint64(0)
+	if dataLen <= maxDataPerBlock {
+		if err := s.writeFragment(RecordTypeFull, data); err != nil {
+			return err
+		}
+	} else {
+		// FIRST fragment
+		if err := s.writeFragment(RecordTypeFirst, data[offset:offset+maxDataPerBlock]); err != nil {
 			return err
 		}
 		offset += maxDataPerBlock
+
+		// MIDDLE fragmenti
+		for offset+maxDataPerBlock < dataLen {
+			if err := s.writeFragment(RecordTypeMiddle, data[offset:offset+maxDataPerBlock]); err != nil {
+				return err
+			}
+			offset += maxDataPerBlock
+		}
+
+		// LAST fragment
+		if err := s.writeFragment(RecordTypeLast, data[offset:]); err != nil {
+			return err
+		}
 	}
 
-	// Write last fragment
-	lastChunk := data[offset:]
-	return s.writeFragment(RecordTypeLast, lastChunk)
-}
-
-// writeFragment writes a single fragment to the segment
-func (s *Segment) writeFragment(recordType RecordType, data []byte) error {
-	// Check if segment is full
-	if s.curBlocks >= s.maxBlocks {
-		return types.New(types.ErrWAL, "writeFragment", fmt.Errorf("segment %d full", s.id))
-	}
-
-	// Create block buffer
-	blockBuf := make([]byte, s.blockSize)
-	pos := 0
-
-	// Write record type (1 byte)
-	blockBuf[pos] = byte(recordType)
-	pos++
-
-	// Write data length (4 bytes, uint32)
-	dataLen := uint32(len(data))
-	blockBuf[pos] = byte(dataLen)
-	blockBuf[pos+1] = byte(dataLen >> 8)
-	blockBuf[pos+2] = byte(dataLen >> 16)
-	blockBuf[pos+3] = byte(dataLen >> 24)
-	pos += 4
-
-	// Write data
-	copy(blockBuf[pos:], data)
-	// Remaining bytes are already zero (padding)
-
-	// Write block using BlockManager
-	err := s.blockManager.WriteBlock(s.path, block.BlockID(s.curBlocks), blockBuf)
-	if err != nil {
-		return types.New(types.ErrWAL, "writeFragment.WriteBlock", err)
-	}
-
-	// Update segment metadata
-	s.curBlocks++
+	// Update maxLSN
 	s.maxLSN++
 
 	return nil
 }
 
-// ReadRecord reads a complete record from the segment starting at the given block index
-// Returns the record and the number of blocks read (for advancing the index)
+// writeFragment writes one fragment into one segment block.
+func (s *Segment) writeFragment(recordType RecordType, data []byte) error {
+	if s.curBlocks >= s.maxBlocks {
+		return types.New(types.ErrWAL, "writeFragment", fmt.Errorf("segment %d pun", s.id))
+	}
+
+	blockBuf := make([]byte, s.blockSize)
+	pos := uint64(0)
+
+	// Position 0-3: reserved for CRC (filled at the end)
+	pos += 4
+
+	// Position 4-5: Size (uint16, little-endian)
+	dataLen := uint16(len(data))
+	blockBuf[pos] = byte(dataLen)
+	blockBuf[pos+1] = byte(dataLen >> 8)
+	pos += 2
+
+	// Position 6: Type (1B)
+	blockBuf[pos] = byte(recordType)
+	pos++
+
+	// Position 7-10: LogNumber (uint32, little-endian) = segment ID
+	logNum := uint32(s.id)
+	blockBuf[pos] = byte(logNum)
+	blockBuf[pos+1] = byte(logNum >> 8)
+	blockBuf[pos+2] = byte(logNum >> 16)
+	blockBuf[pos+3] = byte(logNum >> 24)
+	pos += 4
+
+	// Position 11+: Payload (data)
+	copy(blockBuf[pos:], data)
+	// The rest of the block is already zero (padding) - make initializes to 0
+
+	// Compute CRC over: Size + Type + LogNumber + Payload
+	blockCRC := crc32.ChecksumIEEE(blockBuf[4:]) // everything after CRC field
+	blockBuf[0] = byte(blockCRC)
+	blockBuf[1] = byte(blockCRC >> 8)
+	blockBuf[2] = byte(blockCRC >> 16)
+	blockBuf[3] = byte(blockCRC >> 24)
+
+	// Write block via BlockManager
+	if err := s.blockManager.WriteBlock(s.path, block.BlockID(s.curBlocks), blockBuf); err != nil {
+		return types.New(types.ErrWAL, "writeFragment.WriteBlock", err)
+	}
+
+	s.curBlocks++
+	return nil
+}
+
+// ReadRecord reads a complete record from the segment starting at the given block index.
+// Returns the record, number of blocks read, and an optional error.
 func (s *Segment) ReadRecord(startBlock uint64) (*Record, uint64, error) {
 	var completeData []byte
 	blocksRead := uint64(0)
 	currentBlock := startBlock
 
 	for {
-		// Read block using BlockManager
 		blockData, err := s.blockManager.ReadBlock(s.path, block.BlockID(currentBlock))
 		if err != nil {
 			return nil, 0, types.New(types.ErrWAL, "ReadRecord.ReadBlock", err)
 		}
 
-		// Parse header
-		if len(blockData) < 5 {
-			return nil, 0, types.New(types.ErrWAL, "ReadRecord", fmt.Errorf("block too small"))
+		if uint64(len(blockData)) < blockHeaderSize {
+			return nil, 0, types.New(types.ErrWAL, "ReadRecord",
+				fmt.Errorf("blok %d premali (%d B, ocekivano >= %d B)",
+					currentBlock, len(blockData), blockHeaderSize))
 		}
 
-		recordType := RecordType(blockData[0])
-		dataLen := uint32(blockData[1]) | uint32(blockData[2])<<8 |
-			uint32(blockData[3])<<16 | uint32(blockData[4])<<24
+		// Verify block CRC
+		storedBlockCRC := uint32(blockData[0]) |
+			uint32(blockData[1])<<8 |
+			uint32(blockData[2])<<16 |
+			uint32(blockData[3])<<24
+		computedBlockCRC := crc32.ChecksumIEEE(blockData[4:])
+		if storedBlockCRC != computedBlockCRC {
+			return nil, 0, types.New(types.ErrCorruptedData, "ReadRecord",
+				fmt.Errorf("blok %d: CRC greska (stored=0x%08X, computed=0x%08X)",
+					currentBlock, storedBlockCRC, computedBlockCRC))
+		}
 
-		// Extract fragment data
-		fragmentData := blockData[5 : 5+dataLen]
+		// Size (2B, uint16)
+		dataLen := uint16(blockData[4]) | uint16(blockData[5])<<8
+
+		// Type (1B)
+		recordType := RecordType(blockData[6])
+
+		// Check that Size does not exceed block boundary
+		maxPayload := uint16(s.blockSize - blockHeaderSize)
+		if dataLen > maxPayload {
+			return nil, 0, types.New(types.ErrCorruptedData, "ReadRecord",
+				fmt.Errorf("blok %d: nevalidan Size=%d (max=%d)", currentBlock, dataLen, maxPayload))
+		}
+
+		// Read payload
+		fragmentData := blockData[blockHeaderSize : blockHeaderSize+uint64(dataLen)]
 		completeData = append(completeData, fragmentData...)
 		blocksRead++
 		currentBlock++
 
-		// Check if we've read the complete record
+		// Check whether we have read the complete logical record
 		if recordType == RecordTypeFull || recordType == RecordTypeLast {
 			break
 		}
 
-		// Continue reading if this is First or Middle fragment
+		// Continue reading for FIRST and MIDDLE fragments
 		if currentBlock >= s.curBlocks {
-			return nil, 0, types.New(types.ErrWAL, "ReadRecord", fmt.Errorf("incomplete record"))
+			return nil, 0, types.New(types.ErrWAL, "ReadRecord",
+				fmt.Errorf("nekompletan zapis: kraj segmenta na bloku %d", currentBlock))
 		}
 	}
 
-	// Decode the complete data into a Record
+	// Decode complete data into Record
 	rec, err := Decode(completeData)
 	if err != nil {
 		return nil, 0, types.New(types.ErrCorruptedData, "ReadRecord.Decode", err)
@@ -209,12 +244,12 @@ func (s *Segment) ReadRecord(startBlock uint64) (*Record, uint64, error) {
 	return rec, blocksRead, nil
 }
 
-// Close closes the segment (no-op since BlockManager handles file handles)
+// Close closes the segment (no-op because BlockManager manages file handles).
 func (s *Segment) Close() error {
 	return nil
 }
 
-// Sync marks the segment as persisted
+// Sync marks the segment as persisted.
 func (s *Segment) Sync() error {
 	s.persisted = true
 	return nil

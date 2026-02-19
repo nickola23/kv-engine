@@ -7,7 +7,7 @@
     "CheckpointDir": "data/checkpoints"
   },
   "WAL": {
-    "SegmentMaxRecords": 1024,
+    "SegmentMaxRecords": 2,
     "SegmentBlockSize": 4096,
     "EnableCRC": true
   },
