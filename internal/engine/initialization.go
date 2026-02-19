@@ -108,6 +108,12 @@ func (e *KVEngine) replayWAL() error {
 		tombstone := len(walRecord.Value) == 0
 		ttl := int64(0)
 
+		if e.activeMemtable.IsFull() {
+			if err := e.performFlush(); err != nil {
+				return types.New(types.ErrInternal, "Put", fmt.Errorf("flush failed: %w", err))
+			}
+		}
+
 		if err := e.activeMemtable.Put(walRecord.Key, walRecord.Value, tombstone, ttl); err != nil {
 			return types.New(types.ErrMemtable, "replayWAL",
 				fmt.Errorf("failed to replay record %s: %w", walRecord.Key, err))
