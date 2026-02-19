@@ -61,7 +61,7 @@ func main() {
 				fmt.Println("Goodbye!")
 				return
 			}
-			
+
 			if engineErr, ok := err.(*types.EngineError); ok {
 				fmt.Printf("--- Engine Error Details ---\n")
 				fmt.Printf("Code:       %v\n", engineErr.Code)
@@ -72,7 +72,7 @@ func main() {
 					fmt.Printf("Original Error: <nil>\n")
 				}
 			} else {
-				// U slučaju da je bačena neka obična greška koja nije EngineError
+				// In case a regular error is thrown that is not an EngineError
 				fmt.Printf("Unknown error: %v\n", err)
 			}
 		}
@@ -297,13 +297,13 @@ func handlePut(kvEngine *engine.KVEngine, parts []string) error {
 		}
 		ttlNanos := ttlSeconds * 1000000000 // Convert to nanoseconds
 		err = kvEngine.PutWithTTL(key, value, ttlNanos)
-		
+
 		if err == nil {
 			fmt.Printf("✓ Successfully stored key '%s' (expires in %d seconds)\n", key, ttlSeconds)
 		}
 	} else {
 		err = kvEngine.Put(key, value)
-		
+
 		if err == nil {
 			fmt.Printf("✓ Successfully stored key '%s'\n", key)
 		}
@@ -342,7 +342,7 @@ func handleDelete(kvEngine *engine.KVEngine, parts []string) error {
 
 	key := parts[1]
 	err := kvEngine.Delete(key)
-	
+
 	if err != nil {
 		// For key not found, just show info (not an error)
 		if isErrorCode(err, types.ErrKeyNotFound) {
@@ -398,7 +398,7 @@ func handlePrefixScan(kvEngine *engine.KVEngine, parts []string) error {
 
 	fmt.Printf("Prefix Scan Results (prefix='%s', page=%d, size=%d):\n", prefix, page, pageSize)
 	fmt.Println(strings.Repeat("-", 60))
-	
+
 	if len(results) == 0 {
 		fmt.Println("No results found")
 		return nil
@@ -446,7 +446,7 @@ func handleRangeScan(kvEngine *engine.KVEngine, parts []string) error {
 
 	fmt.Printf("Range Scan Results (range=['%s', '%s'], page=%d, size=%d):\n", minKey, maxKey, page, pageSize)
 	fmt.Println(strings.Repeat("-", 60))
-	
+
 	if len(results) == 0 {
 		fmt.Println("No results found")
 		return nil
@@ -490,7 +490,7 @@ func handlePrefixIterate(kvEngine *engine.KVEngine, parts []string) error {
 		}
 
 		input = strings.TrimSpace(input)
-		
+
 		switch strings.ToLower(input) {
 		case "next", "n":
 			record, err := iter.Next()
@@ -526,7 +526,7 @@ func handleRangeIterate(kvEngine *engine.KVEngine, parts []string) error {
 
 	minKey := parts[1]
 	maxKey := parts[2]
-	
+
 	iter, err := kvEngine.RangeIterate(minKey, maxKey)
 	if err != nil {
 		return fmt.Errorf("failed to create iterator: %w", err)
@@ -548,7 +548,7 @@ func handleRangeIterate(kvEngine *engine.KVEngine, parts []string) error {
 		}
 
 		input = strings.TrimSpace(input)
-		
+
 		switch strings.ToLower(input) {
 		case "next", "n":
 			record, err := iter.Next()
@@ -597,7 +597,7 @@ func handleBatchWrite(kvEngine *engine.KVEngine, parts []string) error {
 		}
 
 		input = strings.TrimSpace(input)
-		
+
 		switch strings.ToLower(input) {
 		case "commit":
 			// Execute all operations
@@ -605,13 +605,13 @@ func handleBatchWrite(kvEngine *engine.KVEngine, parts []string) error {
 				fmt.Println("No operations to commit")
 				return nil
 			}
-			
+
 			fmt.Printf("Committing %d operations...\n", len(records))
-			
+
 			if err := kvEngine.BatchWrite(records); err != nil {
 				return err
 			}
-			
+
 			fmt.Printf("✓ Successfully committed %d operations\n", len(records))
 			return nil
 
@@ -645,10 +645,10 @@ func handleBatchWrite(kvEngine *engine.KVEngine, parts []string) error {
 				fmt.Println("Invalid format. Use: <key> <value>")
 				continue
 			}
-			
+
 			key := batchParts[0]
 			value := []byte(batchParts[1])
-			
+
 			// Create record
 			record := types.Record{
 				Key:       key,
@@ -657,9 +657,9 @@ func handleBatchWrite(kvEngine *engine.KVEngine, parts []string) error {
 				Timestamp: 0, // Will be set by engine
 				TTL:       0,
 			}
-			
+
 			records = append(records, record)
-			
+
 			fmt.Printf("  ✓ Queued: %s = %s (total: %d)\n", key, formatValue(value), len(records))
 		}
 	}
@@ -676,11 +676,11 @@ func handleDeleteRange(kvEngine *engine.KVEngine, parts []string) error {
 	// Confirm deletion
 	fmt.Printf("⚠ WARNING: This will delete all keys in range ['%s', '%s']\n", minKey, maxKey)
 	fmt.Print("Type 'yes' to confirm: ")
-	
+
 	reader := bufio.NewReader(os.Stdin)
 	response, _ := reader.ReadString('\n')
 	response = strings.TrimSpace(strings.ToLower(response))
-	
+
 	if response != "yes" {
 		fmt.Println("✗ Deletion cancelled")
 		return nil
@@ -985,7 +985,7 @@ func handleSimHashDistance(kvEngine *engine.KVEngine, parts []string) error {
 	fmt.Printf("Note: SimHash distance calculation between '%s' and '%s'\n", name1, name2)
 	fmt.Println("This feature requires retrieving both fingerprints and calculating Hamming distance")
 	fmt.Println("Implementation depends on how SimHash is stored in your engine")
-	
+
 	return nil
 }
 
@@ -1063,7 +1063,7 @@ func formatValue(value []byte) string {
 		}
 		return str
 	}
-	
+
 	hexStr := hex.EncodeToString(value)
 	if len(hexStr) > maxLen {
 		return "0x" + hexStr[:maxLen] + "..."
@@ -1082,7 +1082,7 @@ func getEngineError(err error) (*types.EngineError, bool) {
 	if err == nil {
 		return nil, false
 	}
-	
+
 	if engineErr, ok := err.(*types.EngineError); ok {
 		return engineErr, true
 	}
