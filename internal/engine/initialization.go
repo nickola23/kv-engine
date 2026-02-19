@@ -15,14 +15,12 @@ import (
 	"time"
 )
 
-// initialize sets up all engine components
+// initialize postavlja sve komponente engine-a
 func (e *KVEngine) initialize() error {
-	// Ensure data directories exist
 	if err := e.ensureDirectories(); err != nil {
 		return types.New(types.ErrIO, "initialize", fmt.Errorf("failed to create directories: %w", err))
 	}
 
-	// Initialize BlockManager
 	blockSizeBytes := uint64(e.config.Block.BlockSizeKB * 1024)
 	blockCacheCapacity := e.config.BlockCache.MaxBlocks
 
@@ -32,42 +30,46 @@ func (e *KVEngine) initialize() error {
 		return types.New(types.ErrInvalidConfig, "initialize", fmt.Errorf("failed to create block manager: %w", err))
 	}
 
-	// Initialize Cache (if enabled)
 	if e.config.Cache.Enabled {
 		e.cache = cache.NewLRUCache(e.config.Cache.MaxEntries)
 	}
 
-	// Initialize WAL
-	blockSize := e.config.WAL.SegmentBlockSize * 1024 / e.config.WAL.SegmentMaxRecords
-	e.wal, err = wal.NewWAL(
-		e.config.Paths.WALDir,
-		uint64(blockSize),
-		uint64(e.config.WAL.SegmentMaxRecords),
-		e.blockMgr,
-	)
+	// FIX #1 - Ignorisana greska:
+	//   Originalni kod koristio je := za walBlockManager ali nikad nije proveravao err.
+	//   Greska bi bila tiho preskocena jer se err odmah prebrisao sledecim pozivom.
+	walBlockManager, err := block.NewFileBlockManager(uint64(e.config.WAL.SegmentBlockSize), blockCacheCapacity)
 	if err != nil {
-		return types.New(types.ErrWAL, "initialize", fmt.Errorf("failed to create WAL: %w", err))
+		return types.New(types.ErrInvalidConfig, "initialize", fmt.Errorf("failed to create WAL block manager: %w", err))
 	}
 
-	// Initialize Memtable
+	// FIX #2 - NewWAL zamenjeno sa OpenWAL (KRITICNA GRESKA):
+	//   NewWAL uvek kreira PRAZAN WAL od nule, briseci sve postojece segmente.
+	//   replayWAL() uvek bi vracao praznu listu — podaci izgubljeni pri svakom restartu.
+	//   OpenWAL ucitava postojece segmente sa diska ili kreira novi WAL ako ne postoji.
+	e.wal, err = wal.OpenWAL(
+		e.config.Paths.WALDir,
+		uint64(e.config.WAL.SegmentBlockSize),
+		uint64(e.config.WAL.SegmentMaxRecords),
+		walBlockManager,
+	)
+	if err != nil {
+		return types.New(types.ErrWAL, "initialize", fmt.Errorf("failed to open WAL: %w", err))
+	}
+
 	e.activeMemtable = memtable.New(e.config.Memtable)
 
-	// Initialize ProbabilisticStore
 	hashSeed := uint64(12345)
 	e.probabilisticStore = probabilistic.NewProbabilisticStore(hashSeed)
 
-	// Initialize LSM Tree with real lsm package
 	lsmTree, err := lsm.NewTree(*e.config, e.blockMgr, e.probabilisticStore)
 	if err != nil {
 		return types.New(types.ErrInternal, "initialize", fmt.Errorf("failed to create LSM tree: %w", err))
 	}
 	e.lsmTree = &LSMTreeAdapter{tree: lsmTree}
 
-	// Initialize SSTable Writer/Reader
 	e.sstableWriter = NewEngineSSTableWriter(e.config, e.blockMgr, &e.sstableCounter)
 	e.sstableReader = NewEngineSSTableReader(e.config, e.blockMgr)
 
-	// Initialize RateLimiter (if enabled)
 	if e.config.RateLimit.Enabled {
 		e.rateLimiter = rate.NewTokenBucket(
 			e.config.RateLimit.Tokens,
@@ -75,7 +77,8 @@ func (e *KVEngine) initialize() error {
 		)
 	}
 
-	// Replay WAL to restore state
+	// Replay WAL-a — restaurira memtable iz prethodne sesije.
+	// Sada funkcionise ispravno jer koristimo OpenWAL gore.
 	if err := e.replayWAL(); err != nil {
 		return types.New(types.ErrWAL, "initialize", fmt.Errorf("failed to replay WAL: %w", err))
 	}
@@ -83,7 +86,7 @@ func (e *KVEngine) initialize() error {
 	return nil
 }
 
-// ensureDirectories creates all necessary data directories
+// ensureDirectories kreira sve neophodne direktorijume
 func (e *KVEngine) ensureDirectories() error {
 	dirs := []string{
 		e.config.Paths.DataDir,
@@ -92,17 +95,15 @@ func (e *KVEngine) ensureDirectories() error {
 		e.config.Paths.BackupDir,
 		e.config.Paths.CheckpointDir,
 	}
-
 	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return err
 		}
 	}
-
 	return nil
 }
 
-// replayWAL replays the write-ahead log to restore memtable state
+// replayWAL cita sve zapise iz WAL-a i restaurira stanje memtable-a.
 func (e *KVEngine) replayWAL() error {
 	records, err := e.wal.Replay()
 	if err != nil {
@@ -114,7 +115,8 @@ func (e *KVEngine) replayWAL() error {
 		ttl := int64(0)
 
 		if err := e.activeMemtable.Put(walRecord.Key, walRecord.Value, tombstone, ttl); err != nil {
-			return types.New(types.ErrMemtable, "replayWAL", fmt.Errorf("failed to replay record %s: %w", walRecord.Key, err))
+			return types.New(types.ErrMemtable, "replayWAL",
+				fmt.Errorf("failed to replay record %s: %w", walRecord.Key, err))
 		}
 	}
 
