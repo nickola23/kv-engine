@@ -108,7 +108,26 @@ func (p *ProbabilisticStore) Create(name string, params map[string]int) ([]byte,
 
 // Build ADD operation.
 func (p *ProbabilisticStore) Add(st uint8, payload []byte) []byte {
-	return wrapOp(StructureType(st), 1, payload)
+	structType := StructureType(st)
+	
+	// Encode the payload according to the structure type
+	var encodedPayload []byte
+	switch structType {
+	case typeBloom:
+		encodedPayload = p.bloom.AddOp(payload)
+	case typeCMS:
+		encodedPayload = p.cms.AddOp(payload)
+	case typeHLL:
+		encodedPayload = p.hll.AddOp(payload)
+	case typeSimHash:
+		encodedPayload = p.simhash.AddOp(payload, 1)
+	default:
+		// Fallback: just wrap the raw payload (shouldn't happen)
+		encodedPayload = payload
+	}
+	
+	// Now wrap the encoded operation
+	return wrapOp(structType, 1, encodedPayload)
 }
 
 // Build DELETE operation.

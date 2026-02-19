@@ -174,17 +174,22 @@ func (b *BTreeMemTable) IsFull() bool {
 	return b.size >= b.maxCapacity
 }
 
+// Flush vraća sve zapise sortirane po ključu (in-order obilazak B stabla),
+// ali NE briše podatke iz tabele.
+// Podaci ostaju dostupni za čitanje sve dok se ne pozove Clear().
 func (b *BTreeMemTable) Flush() ([]types.Record, error) {
 	var records []types.Record
 	b.inOrder(b.root, &records)
+	return records, nil
+}
 
-	// Clear the memtable after flush
+// Clear briše sve podatke iz tabele. Poziva se nakon što su podaci
+// sigurno zapisani u SSTable.
+func (b *BTreeMemTable) Clear() {
 	b.root = &btreeNode{
 		leaf: true,
 	}
 	b.size = 0
-
-	return records, nil
 }
 
 func (b *BTreeMemTable) inOrder(node *btreeNode, records *[]types.Record) {

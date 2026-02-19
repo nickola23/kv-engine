@@ -38,12 +38,15 @@ func (e *KVEngine) initialize() error {
 	}
 
 	// Initialize WAL
-	blockSize := e.config.WAL.SegmentBlockSize * 1024 / e.config.WAL.SegmentMaxRecords
+	walBlockManager, err := block.NewFileBlockManager(uint64(e.config.WAL.SegmentBlockSize), blockCacheCapacity)
+	if err != nil {
+		return types.New(types.ErrInvalidConfig, "initialize", fmt.Errorf("failed to create wal block manager: %w", err))
+	}
 	e.wal, err = wal.NewWAL(
 		e.config.Paths.WALDir,
-		uint64(blockSize),
+		uint64(e.config.WAL.SegmentBlockSize),
 		uint64(e.config.WAL.SegmentMaxRecords),
-		e.blockMgr,
+		walBlockManager,
 	)
 	if err != nil {
 		return types.New(types.ErrWAL, "initialize", fmt.Errorf("failed to create WAL: %w", err))

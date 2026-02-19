@@ -36,7 +36,7 @@ func (m *HashMapMemTable) Put(key string, value []byte, tombstone bool, ttl int6
 
 	// Check capacity before adding new entry
 	if m.size >= m.maxCapacity {
-		return fmt.Errorf("memtable is full (capacity: %d)", m.maxCapacity)
+		return types.New(types.ErrMemtable, "memtable.put", fmt.Errorf("memtable is full (capacity: %d)", m.maxCapacity))
 	}
 
 	m.data[key] = types.Record{
@@ -63,6 +63,8 @@ func (m *HashMapMemTable) IsFull() bool {
 	return m.size >= m.maxCapacity
 }
 
+// Flush vraća sve zapise sortirane po ključu, ali NE briše podatke iz tabele.
+// Podaci ostaju dostupni za čitanje sve dok se ne pozove Clear().
 func (m *HashMapMemTable) Flush() ([]types.Record, error) {
 	var records []types.Record
 
@@ -75,9 +77,10 @@ func (m *HashMapMemTable) Flush() ([]types.Record, error) {
 		return records[i].Key < records[j].Key
 	})
 
-	// Clear the memtable after flush
+	return records, nil
+}
+
+func (m *HashMapMemTable) Clear() {
 	m.data = make(map[string]types.Record)
 	m.size = 0
-
-	return records, nil
 }

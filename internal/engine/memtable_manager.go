@@ -7,53 +7,102 @@ import (
 	"fmt"
 )
 
-// performFlush flushes memtable to SSTable
-func (e *KVEngine) performFlush() error {
-	records, err := e.activeMemtable.Flush()
-	if err != nil {
-		return types.New(types.ErrMemtable, "performFlush", fmt.Errorf("memtable flush failed: %w", err))
-	}
+// rotateMemtable se poziva kada se aktiva memtable popuni.
+// Aktiva postaje immutable (read-only), a nova prazna memtable postaje aktiva.
+// Vraća true ako treba da se uradi flush na disk (sve N tabele su pune).
+func (e *KVEngine) rotateMemtable() bool {
+	// Aktiva prelazi u immutable listu
+	e.immutableMemtables = append(e.immutableMemtables, e.activeMemtable)
+	// Nova prazna tabela postaje aktiva
+	e.activeMemtable = memtable.New(e.config.Memtable)
 
-	if len(records) == 0 {
+	// Flush se radi tek kada imamo TableCount immutable tabela
+	// (što znači da je N-ta tabela upravo postala immutable, tj. sve N su pune)
+	return len(e.immutableMemtables) >= e.config.Memtable.TableCount
+}
+
+// flushOldestImmutable uzima najstariju immutable memtable, flushuje je na disk,
+// a zatim je čisti iz memorije.
+func (e *KVEngine) flushOldestImmutable() error {
+	if len(e.immutableMemtables) == 0 {
 		return nil
 	}
 
-	// Handle multi-memtable logic
-	if e.config.Memtable.TableCount > 1 {
-		e.immutableMemtables = append(e.immutableMemtables, e.activeMemtable)
-		e.activeMemtable = memtable.New(e.config.Memtable)
+	// Uzimamo najstariju immutable tabelu (FIFO redosled)
+	oldest := e.immutableMemtables[0]
 
-		if len(e.immutableMemtables) > e.config.Memtable.TableCount {
-			e.immutableMemtables = e.immutableMemtables[1:]
-		}
+	// Dohvatamo zapise — Flush() samo čita, ne briše podatke
+	records, err := oldest.Flush()
+	if err != nil {
+		return types.New(types.ErrMemtable, "engine.flushOldestImmutable", fmt.Errorf("memtable flush failed: %w", err))
 	}
 
-	// Write SSTable using sstable.Flush
+	if len(records) == 0 {
+		// Nema šta da se flushuje, samo uklonimo iz liste
+		e.immutableMemtables = e.immutableMemtables[1:]
+		return nil
+	}
+
+	// Upisujemo SSTable na disk
 	sstHandle, err := e.sstableWriter.Write(records)
 	if err != nil {
-		return types.New(types.ErrSSTable, "performFlush", fmt.Errorf("SSTable write failed: %w", err))
+		return types.New(types.ErrSSTable, "flushOldestImmutable", fmt.Errorf("SSTable write failed: %w", err))
 	}
 
-	// Insert into LSM Tree
+	// Umetamo u LSM stablo
 	if err := e.lsmTree.Insert(sstHandle); err != nil {
-		return types.New(types.ErrCompaction, "performFlush", fmt.Errorf("LSM insert failed: %w", err))
+		return types.New(types.ErrCompaction, "flushOldestImmutable", fmt.Errorf("LSM insert failed: %w", err))
 	}
 
-	// Truncate WAL
+	// Tek sada kada su podaci sigurno na disku, brišemo iz memorije
+	oldest.Clear()
+	e.immutableMemtables = e.immutableMemtables[1:]
+
+	// Truncate WAL jer su podaci persistovani
 	if len(e.wal.Segments()) > 0 {
 		activeSeg := e.wal.ActiveSeg()
 		if activeSeg != nil && activeSeg.MaxLSN() > 0 {
 			activeSeg.SetPersisted(true)
-
 			if err := e.wal.Truncate(activeSeg.MaxLSN()); err != nil {
 				fmt.Printf("WAL truncate warning: %v\n", err)
 			}
 		}
 	}
 
-	// Check compaction
+	// Proveravamo kompakciju
 	if err := e.lsmTree.Compact(); err != nil {
 		fmt.Printf("Compaction warning: %v\n", err)
+	}
+
+	return nil
+}
+
+// performFlush se poziva kada se aktiva memtable popuni.
+// Rotira memtable i, ako su sve N tabele pune, flushuje najstariju na disk.
+func (e *KVEngine) performFlush() error {
+	shouldFlush := e.rotateMemtable()
+
+	if !shouldFlush {
+		// Još uvek nema dovoljno immutable tabela — čekamo da se popune sve N
+		return nil
+	}
+
+	return e.flushOldestImmutable()
+}
+
+// performFinalFlush se poziva pri zatvaranju engine-a da isprazni sve preostale tabele.
+func (e *KVEngine) performFinalFlush() error {
+	// Najpre rotiramo aktivnu (ako ima podataka)
+	if e.activeMemtable.Size() > 0 {
+		e.immutableMemtables = append(e.immutableMemtables, e.activeMemtable)
+		e.activeMemtable = memtable.New(e.config.Memtable)
+	}
+
+	// Flushujemo sve preostale immutable tabele
+	for len(e.immutableMemtables) > 0 {
+		if err := e.flushOldestImmutable(); err != nil {
+			return err
+		}
 	}
 
 	return nil

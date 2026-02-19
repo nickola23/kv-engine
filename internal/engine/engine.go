@@ -37,6 +37,8 @@ type KVEngine struct {
 	closed bool
 
 	// Memtable management (for multi-memtable support)
+	// activeMemtable  — jedina read-write tabela
+	// immutableMemtables — read-only tabele čekaju flush na disk
 	activeMemtable     Memtable
 	immutableMemtables []Memtable
 
@@ -101,7 +103,9 @@ func (e *KVEngine) PutWithTTL(key string, value []byte, ttl int64) error {
 		e.cache.Put(key, value)
 	}
 
-	// WRITE PATH Step 3: Check if flush is needed
+	// WRITE PATH Step 3: Kada se aktiva popuni, rotiramo i eventualno flushujemo.
+	// performFlush() interno odlučuje da li je vreme za flush na disk
+	// (tek kada se popuni svih N tabela).
 	if e.activeMemtable.IsFull() {
 		if err := e.performFlush(); err != nil {
 			return types.New(types.ErrInternal, "Put", fmt.Errorf("flush failed: %w", err))
@@ -130,49 +134,13 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 
 	// READ PATH Step 2: Check active Memtable
 	if record, found := e.activeMemtable.Get(key); found {
-		if record.Tombstone {
-			if e.cache != nil {
-				e.cache.Delete(key)
-			}
-			return nil, types.New(types.ErrKeyNotFound, "Get", fmt.Errorf("key %s not found (tombstone)", key))
-		}
-
-		if record.TTL > 0 && time.Now().UnixNano() > record.Timestamp+record.TTL {
-			if e.cache != nil {
-				e.cache.Delete(key)
-			}
-			return nil, types.New(types.ErrKeyExpired, "Get", fmt.Errorf("key %s expired", key))
-		}
-
-		if e.cache != nil {
-			e.cache.Put(key, record.Value)
-		}
-
-		return record.Value, nil
+		return e.resolveRecord(record, key)
 	}
 
-	// READ PATH Step 2.5: Check immutable Memtables
+	// READ PATH Step 2.5: Check immutable Memtables (od najnovije ka najstarijoj)
 	for i := len(e.immutableMemtables) - 1; i >= 0; i-- {
 		if record, found := e.immutableMemtables[i].Get(key); found {
-			if record.Tombstone {
-				if e.cache != nil {
-					e.cache.Delete(key)
-				}
-				return nil, types.New(types.ErrKeyNotFound, "Get", fmt.Errorf("key %s not found (tombstone)", key))
-			}
-
-			if record.TTL > 0 && time.Now().UnixNano() > record.Timestamp+record.TTL {
-				if e.cache != nil {
-					e.cache.Delete(key)
-				}
-				return nil, types.New(types.ErrKeyExpired, "Get", fmt.Errorf("key %s expired", key))
-			}
-
-			if e.cache != nil {
-				e.cache.Put(key, record.Value)
-			}
-
-			return record.Value, nil
+			return e.resolveRecord(record, key)
 		}
 	}
 
@@ -186,6 +154,11 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 		return nil, types.New(types.ErrKeyNotFound, "Get", fmt.Errorf("key %s not found", key))
 	}
 
+	return e.resolveRecord(record, key)
+}
+
+// resolveRecord proverava tombstone i TTL, ažurira cache i vraća vrednost.
+func (e *KVEngine) resolveRecord(record types.Record, key string) ([]byte, error) {
 	if record.Tombstone {
 		if e.cache != nil {
 			e.cache.Delete(key)
@@ -246,7 +219,9 @@ func (e *KVEngine) Close() error {
 	}
 	e.closed = true
 
-	if err := e.performFlush(); err != nil {
+	// performFinalFlush flushuje aktivnu + sve preostale immutable tabele,
+	// bez obzira na to jesu li sve N tabele pune
+	if err := e.performFinalFlush(); err != nil {
 		return types.New(types.ErrInternal, "Close", fmt.Errorf("final flush failed: %w", err))
 	}
 
@@ -265,13 +240,14 @@ func (e *KVEngine) Close() error {
 	return nil
 }
 
-// Flush manually triggers a memtable flush
+// Flush manually triggers a flush of all pending memtables to disk,
+// bez obzira na to jesu li sve N tabele pune.
 func (e *KVEngine) Flush() error {
 	if e.closed {
 		return types.New(types.ErrInternal, "Flush", fmt.Errorf("engine is closed"))
 	}
 
-	return e.performFlush()
+	return e.performFinalFlush()
 }
 
 // CompactNow manually triggers compaction

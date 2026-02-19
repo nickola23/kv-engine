@@ -132,6 +132,9 @@ func (s *SkipListMemTable) IsFull() bool {
 	return s.size >= s.maxCapacity
 }
 
+// Flush vraća sve zapise sortirane po ključu (skip lista je već sortirana),
+// ali NE briše podatke iz tabele.
+// Podaci ostaju dostupni za čitanje sve dok se ne pozove Clear().
 func (s *SkipListMemTable) Flush() ([]types.Record, error) {
 	var records []types.Record
 	current := s.head.next[0]
@@ -141,12 +144,15 @@ func (s *SkipListMemTable) Flush() ([]types.Record, error) {
 		current = current.next[0]
 	}
 
-	// Clear the memtable after flush
+	return records, nil
+}
+
+// Clear briše sve podatke iz tabele. Poziva se nakon što su podaci
+// sigurno zapisani u SSTable.
+func (s *SkipListMemTable) Clear() {
 	s.head = &skipNode{
 		next: make([]*skipNode, maxLevel),
 	}
 	s.level = 1
 	s.size = 0
-
-	return records, nil
 }

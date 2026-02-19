@@ -8,5 +8,6 @@ type MemTable interface {
 	Get(key string) (types.Record, bool)
 	Size() int
 	Flush() ([]types.Record, error)
+	Clear()
 	IsFull() bool
 }

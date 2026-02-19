@@ -7,15 +7,15 @@
     "CheckpointDir": "data/checkpoints"
   },
   "WAL": {
-    "SegmentMaxRecords": 1024,
+    "SegmentMaxRecords": 2,
     "SegmentBlockSize": 4096,
     "EnableCRC": true
   },
   "Memtable": {
-    "Implementation": "hashmap",
-    "MaxEntries": 100000,
+    "Implementation": "skiplist",
+    "MaxEntries": 2,
     "MaxSizeKB": 10240,
-    "TableCount": 1
+    "TableCount": 2
   },
   "SSTable": {
     "BlockSizeKB": 4,
@@ -50,7 +50,7 @@
     "MaxBlocks": 1024
   },
   "RateLimit": {
-    "Enabled": false,
+    "Enabled": true,
     "Tokens": 100,
     "RefillIntervalMs": 1000
   },

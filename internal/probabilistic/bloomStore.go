@@ -106,10 +106,10 @@ func (s *BloomStore) SnapshotOp(serialized []byte) []byte {
 // Records MUST be sorted oldest → newest.
 func (s *BloomStore) Reconstruct(records []types.Record) (*BloomFilter, error) {
 	var bf *BloomFilter
+	deleted := false
 
 	for _, r := range records {
 		op, payload, err := decodeOp(r.Value)
-		fmt.Println("Decoded operation:", op, "payload length:", len(payload))
 		if err != nil {
 			return nil, err
 		}
@@ -129,6 +129,7 @@ func (s *BloomStore) Reconstruct(records []types.Record) (*BloomFilter, error) {
 			if err != nil {
 				return nil, err
 			}
+			deleted = false // Re-creating after delete
 
 		case opAdd:
 			if bf == nil {
@@ -142,10 +143,17 @@ func (s *BloomStore) Reconstruct(records []types.Record) (*BloomFilter, error) {
 				return nil, err
 			}
 			bf = restored
+			deleted = false
 
 		case opDelete:
 			bf = nil
+			deleted = true
 		}
+	}
+
+	// If the last operation was a delete, return specific error
+	if deleted {
+		return nil, types.New(types.ErrKeyNotFound, "bloom.reconstruct", fmt.Errorf("structure was deleted"))
 	}
 
 	if bf == nil {
@@ -157,8 +165,36 @@ func (s *BloomStore) Reconstruct(records []types.Record) (*BloomFilter, error) {
 
 // Query logic:
 // Engine must fetch all records for name, then call this.
+// Records are wrapped by ProbabilisticStore, so we need to unwrap them first.
 func (s *BloomStore) QueryFromWrapped(records []types.Record, data []byte) (uint64, error) {
-	bf, err := s.Reconstruct(records)
+	// Unwrap the records to get bloom-specific operations
+	unwrappedRecords := make([]types.Record, 0, len(records))
+	for _, r := range records {
+		// The outer wrapper is: | structType(1B) | op(1B) | payloadLen(8B) | payload |
+		// We need to extract the payload which contains the bloom operation
+		if len(r.Value) < 10 {
+			return 0, types.New(types.ErrCorruptedData, "bloom.query", fmt.Errorf("record too short"))
+		}
+		
+		// Extract the bloom operation from the wrapped format
+		// Skip structType(1B) + op(1B) + payloadLen(8B) = 10 bytes
+		payloadLen := binary.LittleEndian.Uint64(r.Value[2:10])
+		if uint64(len(r.Value[10:])) != payloadLen {
+			return 0, types.New(types.ErrCorruptedData, "bloom.query", fmt.Errorf("payload length mismatch"))
+		}
+		
+		// Create a new record with just the bloom operation (unwrapped)
+		unwrappedRecord := types.Record{
+			Key:       r.Key,
+			Value:     r.Value[10:], // The bloom operation payload
+			Timestamp: r.Timestamp,
+			Tombstone: r.Tombstone,
+			TTL:       r.TTL,
+		}
+		unwrappedRecords = append(unwrappedRecords, unwrappedRecord)
+	}
+	
+	bf, err := s.Reconstruct(unwrappedRecords)
 	if err != nil {
 		return 0, err
 	}
