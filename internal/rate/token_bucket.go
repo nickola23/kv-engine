@@ -23,18 +23,29 @@ func NewTokenBucket(capacity int, refillInterval time.Duration) *TokenBucket {
 	}
 }
 
-func (tb *TokenBucket) SetRefillInterval(i time.Duration) {
-	tb.refillInterval = i
-}
-
 // Reffils token bucket to full capacity if the refill interval has elapsed.
 func (tb *TokenBucket) refill() {
 	now := time.Now()
 	elapsed := now.Sub(tb.lastRefill)
-	if elapsed >= tb.refillInterval {
-		tb.tokens = tb.capacity
-		tb.lastRefill = now
+
+	if elapsed <= 0 {
+		return
 	}
+
+	ratePerNano := float64(tb.capacity) / float64(tb.refillInterval)
+
+	newTokens := int(float64(elapsed) * ratePerNano)
+
+	if newTokens <= 0 {
+		return
+	}
+
+	tb.tokens += newTokens
+	if tb.tokens > tb.capacity {
+		tb.tokens = tb.capacity
+	}
+
+	tb.lastRefill = now
 }
 
 // Allow checks if a token is available and deducts it if so
