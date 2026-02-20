@@ -4,7 +4,6 @@ import (
 	"KVengine-NASP/pkg/types"
 	"encoding/binary"
 	"time"
-	"fmt"
 )
 
 type TokenBucket struct {
@@ -41,7 +40,6 @@ func (tb *TokenBucket) refill() {
 // Allow checks if a token is available and deducts it if so
 // Returning true if the request is allowed.
 func (tb *TokenBucket) Allow() bool {
-	fmt.Println("TOKENS:", tb.tokens)
 	tb.refill()
 
 	if tb.tokens > 0 {

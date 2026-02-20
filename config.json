@@ -49,7 +49,7 @@
     "MaxBlocks": 1024
   },
   "RateLimit": {
-    "Enabled": true,
+    "Enabled": false,
     "Tokens": 2,
     "RefillIntervalMs": 100
   },
