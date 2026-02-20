@@ -23,6 +23,10 @@ func NewTokenBucket(capacity int, refillInterval time.Duration) *TokenBucket {
 	}
 }
 
+func (tb *TokenBucket) SetRefillInterval(i time.Duration) {
+	tb.refillInterval = i
+}
+
 // Reffils token bucket to full capacity if the refill interval has elapsed.
 func (tb *TokenBucket) refill() {
 	now := time.Now()
