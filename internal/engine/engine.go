@@ -73,6 +73,9 @@ func NewEngine(configPath string) (*KVEngine, error) {
 
 // Put adds or updates a key-value pair (WRITE PATH)
 func (e *KVEngine) Put(key string, value []byte) error {
+	if isSystemKey(key) {
+		return types.New(types.ErrInternal, "Put", fmt.Errorf("key %q is reserved for internal use", key))
+	}
 	return e.PutWithTTL(key, value, 0)
 }
 
@@ -117,6 +120,11 @@ func (e *KVEngine) PutWithTTL(key string, value []byte, ttl int64) error {
 		}
 	}
 
+	if err := e.saveTokenBucket(); err != nil {
+		// Non-fatal — logujemo ali ne prekidamo
+		fmt.Printf("WARNING: failed to persist token bucket state: %v\n", err)
+	}
+
 	return nil
 }
 
@@ -124,6 +132,10 @@ func (e *KVEngine) PutWithTTL(key string, value []byte, ttl int64) error {
 func (e *KVEngine) Get(key string) ([]byte, error) {
 	if e.closed {
 		return nil, types.New(types.ErrInternal, "Get", fmt.Errorf("engine is closed"))
+	}
+
+	if isSystemKey(key) {
+		return nil, types.New(types.ErrInternal, "Get", fmt.Errorf("key %q is reserved for internal use", key))
 	}
 
 	if e.rateLimiter != nil && !e.rateLimiter.Allow() {
@@ -159,6 +171,11 @@ func (e *KVEngine) Get(key string) ([]byte, error) {
 		return nil, types.New(types.ErrKeyNotFound, "Get", fmt.Errorf("key %s not found", key))
 	}
 
+	if err := e.saveTokenBucket(); err != nil {
+		// Non-fatal — logujemo ali ne prekidamo
+		fmt.Printf("WARNING: failed to persist token bucket state: %v\n", err)
+	}
+
 	return e.resolveRecord(record, key)
 }
 
@@ -191,6 +208,10 @@ func (e *KVEngine) Delete(key string) error {
 		return types.New(types.ErrInternal, "Delete", fmt.Errorf("engine is closed"))
 	}
 
+	if isSystemKey(key) {
+		return types.New(types.ErrInternal, "Delete", fmt.Errorf("key %q is reserved for internal use", key))
+	}
+
 	if e.rateLimiter != nil && !e.rateLimiter.Allow() {
 		return types.New(types.ErrRateLimited, "Delete", fmt.Errorf("rate limit exceeded"))
 	}
@@ -218,6 +239,11 @@ func (e *KVEngine) Delete(key string) error {
 		if err := e.performFlush(); err != nil {
 			return types.New(types.ErrInternal, "Delete", fmt.Errorf("flush failed: %w", err))
 		}
+	}
+
+	if err := e.saveTokenBucket(); err != nil {
+		// Non-fatal — logujemo ali ne prekidamo
+		fmt.Printf("WARNING: failed to persist token bucket state: %v\n", err)
 	}
 
 	return nil
