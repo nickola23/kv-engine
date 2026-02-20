@@ -5,13 +5,13 @@ import (
 	"KVengine-NASP/internal/config"
 	"KVengine-NASP/pkg/types"
 	"fmt"
-	"io/ioutil"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
-// SSTableHandle represents metadata about a written SSTable
+// SSTableHandle contains metadata about a written SSTable.
 type SSTableHandle struct {
 	BasePath   string
 	MinKey     string
@@ -20,21 +20,22 @@ type SSTableHandle struct {
 	SingleFile bool
 }
 
-// FlushConfig contains configuration for flushing records to SSTable
+// FlushConfig carries everything needed to write records to a new SSTable.
 type FlushConfig struct {
 	Records   []types.Record
 	Config    config.Config
 	BlockMgr  *block.FileBlockManager
-	SSTableID int // Unique ID for this SSTable
+	SSTableID int // monotonically increasing ID, used in the file name
 }
 
-// Flush writes records to SSTable format (single or multiple files based on config)
+// Flush writes sorted records to an SSTable (multi-file or single-file layout
+// depending on fc.Config.SSTable.SingleFile).
+// Records MUST be sorted by key before calling Flush.
 func Flush(fc FlushConfig) (*SSTableHandle, error) {
 	if len(fc.Records) == 0 {
 		return nil, fmt.Errorf("no records to flush")
 	}
 
-	// Generate base path for this SSTable
 	timestamp := time.Now().UnixNano()
 	basePath := filepath.Join(
 		fc.Config.Paths.SSTableDir,
@@ -55,179 +56,196 @@ func Flush(fc FlushConfig) (*SSTableHandle, error) {
 	return handle, flushMultiFile(fc, basePath)
 }
 
-// flushMultiFile writes SSTable as separate files (data, index, summary, filter, merkle)
+// flushMultiFile writes the SSTable as five separate files:
+//   <base>.data    — data blocks
+//   <base>.index   — index entries (key → data byte offset)
+//   <base>.summary — sampled index entries (key → index byte offset) + min/max header
+//   <base>.filter  — bloom filter
+//   <base>.merkle  — merkle tree of data block hashes
+//   <base>.toc.txt — table-of-contents listing all component paths
 func flushMultiFile(fc FlushConfig, basePath string) error {
-	dataPath := basePath + ".data"
-	indexPath := basePath + ".index"
+	dataPath    := basePath + ".data"
+	indexPath   := basePath + ".index"
 	summaryPath := basePath + ".summary"
-	filterPath := basePath + ".filter"
-	merklePath := basePath + ".merkle"
+	filterPath  := basePath + ".filter"
+	merklePath  := basePath + ".merkle"
 
-	// 1. Data Writer
+	// --- 1. Open all writers ---
 	dataWriter, err := NewDataWriter(dataPath, fc.Config.SSTable.BlockSizeKB, fc.BlockMgr)
 	if err != nil {
-		return fmt.Errorf("failed to create data writer: %w", err)
+		return fmt.Errorf("data writer: %w", err)
 	}
-	defer dataWriter.Close()
 
-	// 2. Index Writer
 	indexWriter, err := NewIndexWriter(indexPath, fc.BlockMgr)
 	if err != nil {
-		return fmt.Errorf("failed to create index writer: %w", err)
+		return fmt.Errorf("index writer: %w", err)
 	}
-	defer indexWriter.Close()
 
-	// 3. Summary Writer
 	summaryWriter, err := NewSummaryWriter(summaryPath, fc.Config.SSTable.SummaryStep, fc.BlockMgr)
 	if err != nil {
-		return fmt.Errorf("failed to create summary writer: %w", err)
+		return fmt.Errorf("summary writer: %w", err)
 	}
-	defer summaryWriter.Close()
 
-	// 4. Bloom Filter
-	bloom := NewBloomFilter(len(fc.Records)*10, 7)
+	// Bloom filter sized for the actual number of records with ~1% false-positive rate.
+	bloom := NewBloomFilterOptimal(len(fc.Records), 0.01)
 
-	// Write all records
+	// --- 2. Write all records ---
 	for _, rec := range fc.Records {
-		// Write to data
-		offset, err := dataWriter.Write(rec)
+		// Before writing to the index, capture the current index byte offset
+		// so the summary can record where this entry will land in the index file.
+		indexOffset := indexWriter.CurrentByteOffset()
+
+		// Write record to data; get the data block byte offset.
+		dataOffset, err := dataWriter.Write(rec)
 		if err != nil {
-			return fmt.Errorf("failed to write data: %w", err)
+			return fmt.Errorf("data write for key %q: %w", rec.Key, err)
 		}
 
-		// Write to index
-		if err := indexWriter.Write(rec.Key, offset); err != nil {
-			return fmt.Errorf("failed to write index: %w", err)
+		// Write (key → dataOffset) to index.
+		if err := indexWriter.Write(rec.Key, dataOffset); err != nil {
+			return fmt.Errorf("index write for key %q: %w", rec.Key, err)
 		}
 
-		// Write to summary (every N-th record)
-		if err := summaryWriter.MaybeWrite(rec.Key, offset); err != nil {
-			return fmt.Errorf("failed to write summary: %w", err)
+		// Write sampled (key → indexOffset) to summary.
+		if err := summaryWriter.MaybeWrite(rec.Key, indexOffset); err != nil {
+			return fmt.Errorf("summary write for key %q: %w", rec.Key, err)
 		}
 
-		// Add to bloom filter
+		// Add key to bloom filter.
 		bloom.Add(rec.Key)
 	}
 
-	// Close writers to flush remaining data
+	// --- 3. Close writers (flushes remaining buffers) ---
 	if err := dataWriter.Close(); err != nil {
-		return fmt.Errorf("failed to close data writer: %w", err)
+		return fmt.Errorf("data writer close: %w", err)
 	}
 	if err := indexWriter.Close(); err != nil {
-		return fmt.Errorf("failed to close index writer: %w", err)
+		return fmt.Errorf("index writer close: %w", err)
 	}
 	if err := summaryWriter.Close(); err != nil {
-		return fmt.Errorf("failed to close summary writer: %w", err)
+		return fmt.Errorf("summary writer close: %w", err)
 	}
 
-	// 5. Build and write Merkle tree
+	// --- 4. Build and persist Merkle tree (over data blocks) ---
 	merkle, err := BuildMerkleFromDataViaBlockManager(dataPath, fc.BlockMgr)
 	if err != nil {
-		return fmt.Errorf("failed to build merkle tree: %w", err)
+		return fmt.Errorf("merkle build: %w", err)
 	}
 	if err := merkle.WriteToViaBlockManager(merklePath, fc.BlockMgr); err != nil {
-		return fmt.Errorf("failed to write merkle tree: %w", err)
+		return fmt.Errorf("merkle write: %w", err)
 	}
 
-	// 6. Persist bloom filter
+	// --- 5. Persist bloom filter ---
 	if err := bloom.WriteToFileViaBlockManager(filterPath, fc.BlockMgr); err != nil {
-		return fmt.Errorf("failed to write bloom filter: %w", err)
+		return fmt.Errorf("bloom write: %w", err)
 	}
 
-	return nil
+	// --- 6. Write TOC ---
+	return writeTOC(basePath, []string{dataPath, indexPath, summaryPath, filterPath, merklePath})
 }
 
-// flushSingleFile writes all SSTable components into a single file
-// Layout: [DATA_BLOCKS][INDEX_BLOCKS][SUMMARY_BLOCKS][BLOOM_BLOCKS][MERKLE_BLOCKS][METADATA]
+// flushSingleFile writes all SSTable components into section files that share
+// the same path prefix. Each section is a separately managed file addressed
+// independently by the Block Manager.
+//
+// Section naming: <base>.sst.<section>  (must match lsm/handle.go)
+//   e.g. basePath.sst.data, basePath.sst.index, ...
 func flushSingleFile(fc FlushConfig, basePath string) error {
-	filePath := basePath + ".sst"
+	prefix := basePath + ".sst"
 
-	// For single file, we need to carefully manage block offsets
-	// This is a simplified version - production code would need more sophisticated offset tracking
+	dataSection    := prefix + ".data"
+	indexSection   := prefix + ".index"
+	summarySection := prefix + ".summary"
+	filterSection  := prefix + ".filter"
+	merkleSection  := prefix + ".merkle"
 
-	// Use separate sections with known offsets
-	dataSection := filePath + ".data_section"
-	indexSection := filePath + ".index_section"
-	summarySection := filePath + ".summary_section"
-	filterSection := filePath + ".filter_section"
-	merkleSection := filePath + ".merkle_section"
-
-	// Write each section
 	dataWriter, err := NewDataWriter(dataSection, fc.Config.SSTable.BlockSizeKB, fc.BlockMgr)
 	if err != nil {
-		return err
+		return fmt.Errorf("data writer: %w", err)
 	}
-	defer dataWriter.Close()
 
 	indexWriter, err := NewIndexWriter(indexSection, fc.BlockMgr)
 	if err != nil {
-		return err
+		return fmt.Errorf("index writer: %w", err)
 	}
-	defer indexWriter.Close()
 
 	summaryWriter, err := NewSummaryWriter(summarySection, fc.Config.SSTable.SummaryStep, fc.BlockMgr)
 	if err != nil {
-		return err
+		return fmt.Errorf("summary writer: %w", err)
 	}
-	defer summaryWriter.Close()
 
-	bloom := NewBloomFilter(len(fc.Records)*10, 7)
+	bloom := NewBloomFilterOptimal(len(fc.Records), 0.01)
 
-	// Write records
 	for _, rec := range fc.Records {
-		offset, err := dataWriter.Write(rec)
+		indexOffset := indexWriter.CurrentByteOffset()
+
+		dataOffset, err := dataWriter.Write(rec)
 		if err != nil {
-			return err
+			return fmt.Errorf("data write for key %q: %w", rec.Key, err)
 		}
-
-		if err := indexWriter.Write(rec.Key, offset); err != nil {
-			return err
+		if err := indexWriter.Write(rec.Key, dataOffset); err != nil {
+			return fmt.Errorf("index write for key %q: %w", rec.Key, err)
 		}
-
-		if err := summaryWriter.MaybeWrite(rec.Key, offset); err != nil {
-			return err
+		if err := summaryWriter.MaybeWrite(rec.Key, indexOffset); err != nil {
+			return fmt.Errorf("summary write for key %q: %w", rec.Key, err)
 		}
-
 		bloom.Add(rec.Key)
 	}
 
-	// Close to flush
-	dataWriter.Close()
-	indexWriter.Close()
-	summaryWriter.Close()
+	if err := dataWriter.Close(); err != nil {
+		return fmt.Errorf("data writer close: %w", err)
+	}
+	if err := indexWriter.Close(); err != nil {
+		return fmt.Errorf("index writer close: %w", err)
+	}
+	if err := summaryWriter.Close(); err != nil {
+		return fmt.Errorf("summary writer close: %w", err)
+	}
 
-	// Merkle
 	merkle, err := BuildMerkleFromDataViaBlockManager(dataSection, fc.BlockMgr)
 	if err != nil {
-		return err
+		return fmt.Errorf("merkle build: %w", err)
 	}
 	if err := merkle.WriteToViaBlockManager(merkleSection, fc.BlockMgr); err != nil {
-		return err
+		return fmt.Errorf("merkle write: %w", err)
 	}
 
-	// Bloom
 	if err := bloom.WriteToFileViaBlockManager(filterSection, fc.BlockMgr); err != nil {
-		return err
+		return fmt.Errorf("bloom write: %w", err)
 	}
 
-	// In a production implementation, you would:
-	// 1. Combine all sections into the single file
-	// 2. Write a metadata block at the end with section offsets
-	// 3. Provide readers that can navigate the single file structure
-
-	return nil
+	return writeTOC(basePath, []string{dataSection, indexSection, summarySection, filterSection, merkleSection})
 }
 
+// writeTOC writes a plain-text table-of-contents file listing the paths of all
+// SSTable component files. This makes it easy to discover all files belonging to
+// an SSTable without scanning the directory.
+func writeTOC(basePath string, paths []string) error {
+	tocPath := basePath + ".toc.txt"
+	content := strings.Join(paths, "\n") + "\n"
+	return os.WriteFile(tocPath, []byte(content), 0644)
+}
+
+// WriteTOC is the public method for writing the TOC from a handle.
 func (handle *SSTableHandle) WriteTOC() error {
-	tocPath := handle.BasePath + ".toc.txt"
-
-	files := []string{
-		handle.BasePath + ".data",
-		handle.BasePath + ".index",
-		handle.BasePath + ".summary",
-		handle.BasePath + ".filter",
-		handle.BasePath + ".merkle",
+	var paths []string
+	if handle.SingleFile {
+		prefix := handle.BasePath + ".sst"
+		paths = []string{
+			prefix + ".data",
+			prefix + ".index",
+			prefix + ".summary",
+			prefix + ".filter",
+			prefix + ".merkle",
+		}
+	} else {
+		paths = []string{
+			handle.BasePath + ".data",
+			handle.BasePath + ".index",
+			handle.BasePath + ".summary",
+			handle.BasePath + ".filter",
+			handle.BasePath + ".merkle",
+		}
 	}
-
-	return ioutil.WriteFile(tocPath, []byte(strings.Join(files, "\n")), 0644)
+	return writeTOC(handle.BasePath, paths)
 }

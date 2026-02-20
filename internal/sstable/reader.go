@@ -4,20 +4,25 @@ import (
 	"KVengine-NASP/internal/block"
 	"KVengine-NASP/pkg/types"
 	"fmt"
+	"io"
 )
 
-// SSTableReader provides read access to SSTable components
+// SSTableReader provides the full read path for one SSTable:
+//   1. BloomFilter  — probabilistic early exit
+//   2. Summary      — find rough position in index file (key range check + seek)
+//   3. Index        — scan from summary position to find exact data byte offset
+//   4. Data         — read and decompress the target block, locate the record
 type SSTableReader struct {
 	basePath   string
 	blockMgr   *block.FileBlockManager
 	singleFile bool
 }
 
+// NewSSTableReader creates a reader for the SSTable rooted at basePath.
 func NewSSTableReader(basePath string, singleFile bool, blockMgr *block.FileBlockManager) (*SSTableReader, error) {
 	if blockMgr == nil {
 		return nil, fmt.Errorf("block manager cannot be nil")
 	}
-
 	return &SSTableReader{
 		basePath:   basePath,
 		blockMgr:   blockMgr,
@@ -25,141 +30,140 @@ func NewSSTableReader(basePath string, singleFile bool, blockMgr *block.FileBloc
 	}, nil
 }
 
-// GetDataReader returns a reader for the data component
+// componentPath returns the file path for a given SSTable component.
+// Naming must exactly match lsm/handle.go:
+//   singleFile=true:  basePath + ".sst." + component  (e.g. ".sst.data")
+//   singleFile=false: basePath + "." + component       (e.g. ".data")
+func (r *SSTableReader) componentPath(component string) string {
+	if r.singleFile {
+		return r.basePath + ".sst." + component
+	}
+	return r.basePath + "." + component
+}
+
+// GetDataReader returns a DataReader for this SSTable.
 func (r *SSTableReader) GetDataReader() (*DataReader, error) {
-	path := r.basePath + ".data"
-	if r.singleFile {
-		path = r.basePath + ".sst.data_section"
-	}
-	return NewDataReader(path, r.blockMgr)
+	return NewDataReader(r.componentPath("data"), r.blockMgr)
 }
 
-// GetIndexReader returns a reader for the index component
+// GetIndexReader returns an IndexReader positioned at the beginning of the index.
 func (r *SSTableReader) GetIndexReader() (*IndexReader, error) {
-	path := r.basePath + ".index"
-	if r.singleFile {
-		path = r.basePath + ".sst.index_section"
-	}
-	return NewIndexReader(path, r.blockMgr)
+	return NewIndexReader(r.componentPath("index"), r.blockMgr)
 }
 
-// GetSummaryReader returns a reader for the summary component
+// GetSummaryReader returns a SummaryReader (metadata is pre-loaded).
 func (r *SSTableReader) GetSummaryReader() (*SummaryReader, error) {
-	path := r.basePath + ".summary"
-	if r.singleFile {
-		path = r.basePath + ".sst.summary_section"
-	}
-	return NewSummaryReader(path, r.blockMgr)
+	return NewSummaryReader(r.componentPath("summary"), r.blockMgr)
 }
 
-// GetBloomFilter loads the bloom filter
+// GetBloomFilter loads the bloom filter for this SSTable.
+// k (number of hash functions) is stored in the filter file header alongside
+// the bitset, so no external parameter is needed.
 func (r *SSTableReader) GetBloomFilter() (*BloomFilter, error) {
-	path := r.basePath + ".filter"
-	if r.singleFile {
-		path = r.basePath + ".sst.filter_section"
-	}
-
-	// Size is now read from the file header
-	return ReadBloomFilterViaBlockManager(path, 7, r.blockMgr)
+	return ReadBloomFilterViaBlockManager(r.componentPath("filter"), r.blockMgr)
 }
 
-// GetMerkleTree loads the merkle tree
+// GetMerkleTree loads and deserializes the Merkle tree for this SSTable.
 func (r *SSTableReader) GetMerkleTree() (*MerkleTree, error) {
-	path := r.basePath + ".merkle"
-	if r.singleFile {
-		path = r.basePath + ".sst.merkle_section"
-	}
-	return ReadMerkleViaBlockManager(path, r.blockMgr)
+	return ReadMerkleTreeViaBlockManager(r.componentPath("merkle"), r.blockMgr)
 }
 
-// Get retrieves a record by key using the full SSTable read path
+// Get retrieves a record by key using the full SSTable read path.
+// Returns (record, true, nil) if found, (zero, false, nil) if not present,
+// or (zero, false, err) on I/O or decode errors.
 func (r *SSTableReader) Get(key string) (types.Record, bool, error) {
-	// 1. Check Bloom Filter
+	// --- Step 1: Bloom filter check ---
 	bloom, err := r.GetBloomFilter()
 	if err != nil {
-		return types.Record{}, false, err
+		return types.Record{}, false, fmt.Errorf("bloom filter load: %w", err)
 	}
-
 	if !bloom.MightContain(key) {
-		// Definitely not present
+		// Definitely not in this SSTable.
 		return types.Record{}, false, nil
 	}
 
-	// 2. Check Summary for range
+	// --- Step 2: Summary range check + index seek position ---
 	summaryReader, err := r.GetSummaryReader()
 	if err != nil {
-		return types.Record{}, false, err
+		return types.Record{}, false, fmt.Errorf("summary reader: %w", err)
 	}
 	defer summaryReader.Close()
 
-	metadata := summaryReader.GetMetadata()
-	if key < metadata.MinKey || key > metadata.MaxKey {
-		// Outside key range
+	meta := summaryReader.GetMetadata()
+	if key < meta.MinKey || key > meta.MaxKey {
+		// Key is outside the range of this SSTable.
 		return types.Record{}, false, nil
 	}
 
-	// 3. Binary search in Index
+	// Find the largest sampled key ≤ target → gives us an index byte offset to
+	// seek to. We scan the index from there instead of from the beginning.
+	indexByteOffset, err := summaryReader.FindIndexOffset(key)
+	if err != nil {
+		return types.Record{}, false, fmt.Errorf("summary scan: %w", err)
+	}
+
+	// --- Step 3: Index scan (from the summary-guided position) ---
 	indexReader, err := r.GetIndexReader()
 	if err != nil {
-		return types.Record{}, false, err
+		return types.Record{}, false, fmt.Errorf("index reader: %w", err)
 	}
 	defer indexReader.Close()
 
-	// Simplified: linear search through index
-	// Production: binary search or use summary to narrow down
+	// Seek the index reader to the byte offset provided by the summary.
+	if indexByteOffset > 0 {
+		if err := indexReader.SeekToByteOffset(indexByteOffset, r.blockMgr); err != nil {
+			return types.Record{}, false, fmt.Errorf("index seek: %w", err)
+		}
+	}
+
+	// Scan forward in the index until we find the key or pass it.
 	var dataOffset int64 = -1
 	for {
 		entry, err := indexReader.Read()
-		if err != nil {
+		if err == io.EOF {
 			break
 		}
+		if err != nil {
+			return types.Record{}, false, fmt.Errorf("index read: %w", err)
+		}
 		if entry.Key == key {
-			dataOffset = entry.Offset
+			dataOffset = entry.DataOffset
+			break
+		}
+		if entry.Key > key {
+			// Passed the key — it is not in the index.
 			break
 		}
 	}
 
-	if dataOffset == -1 {
+	if dataOffset < 0 {
+		// Key passed bloom + summary range check but is not in the index.
+		// This is a bloom filter false positive.
 		return types.Record{}, false, nil
 	}
 
-	// 4. Read from Data
+	// --- Step 4: Read the record from the data file ---
 	dataReader, err := r.GetDataReader()
 	if err != nil {
-		return types.Record{}, false, err
+		return types.Record{}, false, fmt.Errorf("data reader: %w", err)
 	}
 	defer dataReader.Close()
 
-	record, err := dataReader.ReadAt(dataOffset)
+	record, err := dataReader.ReadAt(dataOffset, key)
 	if err != nil {
-		return types.Record{}, false, err
+		return types.Record{}, false, fmt.Errorf("data read at offset %d: %w", dataOffset, err)
 	}
 
 	return record, true, nil
 }
 
-// ReadMerkleViaBlockManager reads merkle tree using block manager
-func ReadMerkleViaBlockManager(path string, blockMgr *block.FileBlockManager) (*MerkleTree, error) {
-	// Read all blocks
-	var allData []byte
-	blockID := block.BlockID(0)
-
-	for {
-		blockData, err := blockMgr.ReadBlock(path, blockID)
-		if err != nil {
-			break
-		}
-		allData = append(allData, blockData...)
-		blockID++
+// ValidateMerkle validates the data file's integrity against the stored Merkle tree.
+// Returns (true, -1, nil) if all data blocks are intact, or (false, blockIdx, nil)
+// if block blockIdx has been corrupted.
+func (r *SSTableReader) ValidateMerkle() (bool, int, error) {
+	merkle, err := r.GetMerkleTree()
+	if err != nil {
+		return false, -1, fmt.Errorf("merkle tree load: %w", err)
 	}
-
-	if len(allData) == 0 {
-		return nil, fmt.Errorf("no merkle data found")
-	}
-
-	// Parse merkle data (simplified - production needs better parsing)
-	return &MerkleTree{
-		Root:   allData[:32], // First 32 bytes as root hash
-		Leaves: [][]byte{},   // Would need to parse actual structure
-	}, nil
+	return merkle.ValidateDataViaBlockManager(r.componentPath("data"), r.blockMgr)
 }

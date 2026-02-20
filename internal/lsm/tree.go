@@ -1,39 +1,36 @@
 // Package lsm implements a Log-Structured Merge Tree (LSM Tree).
 //
-// Architecture (from the project spec, section 1.4 and the LSM presentation):
+// Architecture (spec section 1.4 and LSM presentation):
 //
-//   Level 0 (C0) = Memtable (in memory, managed by the engine, NOT by this package)
+//   Level 0 (C0) = Memtable (in memory, managed by the engine, NOT this package)
 //   Level 1 (C1) … Ck = SSTables on disk, organised in levels
 //
 //   When the Memtable fills up, the engine calls Insert() with the new SSTable
 //   handle (level 0 in the LSM sense = the freshest disk level).
 //
-//   Search proceeds from lower-indexed levels (newer) to higher (older),
-//   as described in the presentation: "How we search from lower to higher levels".
+//   Search proceeds from lower-indexed levels (newer) to higher (older).
 //
 //   Two compaction strategies are supported:
 //     "size-tiered" – merge MaxTablesPerLevel tables per level into Ci+1.
-//     "leveled"     – merge selected table(s) with overlapping tables on Ci+1,
-//                     keeping non-overlapping key ranges per level.
+//     "leveled"     – merge selected table(s) with overlapping tables on Ci+1.
 //
 // All file reads go through the BlockManager (spec section 1.6).
-// All errors use pkg/types/errors.go error types.
 package lsm
 
 import (
+	"KVengine-NASP/internal/block"
 	"KVengine-NASP/internal/config"
 	"KVengine-NASP/internal/probabilistic"
 	"KVengine-NASP/pkg/types"
-	"KVengine-NASP/internal/block"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-			"time"
+	"time"
 )
 
 // Tree is the LSM tree. It is safe for concurrent use.
-// Tree is exported because the Compactor interface (interfaces.go) references *Tree.
+// Exported because the Compactor interface (interfaces.go) references *Tree.
 type Tree struct {
 	levels    []*Level
 	comp      Compactor
@@ -88,9 +85,6 @@ func NewTree(cfg config.Config, bm *block.FileBlockManager, ps *probabilistic.Pr
 // ─── engine.LSMTree interface ─────────────────────────────────────────────────
 
 // Insert adds a new SSTable handle to the appropriate level.
-// The parameter uses an anonymous interface with the same method set as
-// engine.SSTableHandle — structurally identical, so *Tree satisfies
-// engine.LSMTree without an import cycle.
 func (t *Tree) Insert(table interface {
 	Level() int
 	Path() string
@@ -105,7 +99,7 @@ func (t *Tree) Insert(table interface {
 	singleFile := t.cfg.SSTable.SingleFile
 	var dataSuffix string
 	if singleFile {
-		dataSuffix = ".sst.data_section"
+		dataSuffix = ".sst.data"
 	} else {
 		dataSuffix = ".data"
 	}
@@ -122,16 +116,14 @@ func (t *Tree) Insert(table interface {
 
 // Search looks up key in the LSM tree.
 // Levels are searched from L0 (newest) upward, newest-first within each level.
-// Returns the first (most recent) record found, or (_, false, nil) if absent.
 func (t *Tree) Search(key string) (types.Record, bool, error) {
 	for _, l := range t.levels {
-		tables := l.tables
-		// Search newest-first within each level (last added = newest insert).
-		for i := len(tables) - 1; i >= 0; i-- {
-			rec, found, err := searchTable(t.bm, t.blockSize, tables[i], key)
+		// Search newest-first within each level.
+		for i := len(l.tables) - 1; i >= 0; i-- {
+			rec, found, err := searchTable(t.bm, t.blockSize, l.tables[i], key)
 			if err != nil {
 				return types.Record{}, false, types.New(types.ErrSSTable, "lsm.Search",
-					fmt.Errorf("search table %s: %w", tables[i].path, err))
+					fmt.Errorf("search table %s: %w", l.tables[i].path, err))
 			}
 			if found {
 				return rec, true, nil
@@ -156,13 +148,11 @@ func (t *Tree) RangeScan(min, max string) ([]types.Record, error) {
 	})
 }
 
-// Compact checks every level and runs the configured compaction strategy
-// wherever the trigger condition is met. Cascade compaction is handled
-// inside each compactor's Compact() method.
+// Compact checks every level and runs the configured compaction strategy.
 func (t *Tree) Compact() error {
 	for i, l := range t.levels {
 		if i == len(t.levels)-1 {
-			break // cannot compact the last level further
+			break
 		}
 		if t.comp.ShouldCompact(l) {
 			if err := t.comp.Compact(t, i); err != nil {
@@ -176,8 +166,6 @@ func (t *Tree) Compact() error {
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
-// collectMerged fans scanFn out over all SSTables, merges by newest timestamp,
-// and filters out tombstones and expired TTL records.
 func (t *Tree) collectMerged(scanFn func(*Handle) ([]types.Record, error)) ([]types.Record, error) {
 	best := make(map[string]types.Record)
 
@@ -209,28 +197,33 @@ func (t *Tree) collectMerged(scanFn func(*Handle) ([]types.Record, error)) ([]ty
 	return out, nil
 }
 
-// nextPath generates a unique file-path prefix for a new SSTable on level li.
-// Format: <SSTableDir>/sstable_<li>_<timestamp>_<counter>
-// Matches the sstable_<level>_<timestamp> pattern that loadFromDisk parses,
-// so both flush-produced and compaction-produced SSTables are reloaded correctly.
+// nextPath generates a unique file-path prefix for a new SSTable.
+// Format: <SSTableDir>/sstable_<level>_<timestamp>_<counter>
+//
+// loadFromDisk parses the level from parts[1] when splitting on "_",
+// so the "sstable" prefix + level must always be the first two "_"-separated
+// tokens. The timestamp and counter follow.
 func (t *Tree) nextPath(li int) string {
 	t.counter++
-	id := t.counter
 	ts := time.Now().UnixNano()
 	dir := t.cfg.Paths.SSTableDir
 	_ = os.MkdirAll(dir, 0755)
-	return filepath.Join(dir, fmt.Sprintf("sstable_%d_%d_%d", li, ts, id))
+	return filepath.Join(dir, fmt.Sprintf("sstable_%d_%d_%d", li, ts, t.counter))
 }
 
 // loadFromDisk scans SSTableDir for SSTable data files and registers their
 // handles so the tree reflects persisted state after a restart.
 //
-// File naming from sstable.Flush:
-//   SingleFile=true  -> basePath + ".sst.data_section" (sentinel)
-//   SingleFile=false -> basePath + ".data"             (sentinel)
+// Sentinel suffix (identifies exactly one SSTable file on disk):
+//   singleFile=true  → ".sst.data"
+//   singleFile=false → ".data"
 //
-// basePath format: "sstable_<level>_<timestamp>"
-// Level is the first numeric segment after the first underscore.
+// After stripping the sentinel from the filename we get the clean base name,
+// e.g. "sstable_0_1234567890_1" (no ".sst" leftover). The full base path is
+// then filepath.Join(dir, baseName).
+//
+// Level is parsed from baseName: "sstable_<level>_<timestamp>_<counter>"
+// → SplitN on "_" gives ["sstable", "<level>", ...] → parts[1].
 func (t *Tree) loadFromDisk() error {
 	dir := t.cfg.Paths.SSTableDir
 	entries, err := os.ReadDir(dir)
@@ -244,28 +237,30 @@ func (t *Tree) loadFromDisk() error {
 
 	singleFile := t.cfg.SSTable.SingleFile
 
-	// Choose the sentinel suffix that identifies one SSTable on disk.
+	// The sentinel is the complete suffix we look for and strip.
+	// singleFile=true:  "sstable_0_123_1.sst.data"  → strip ".sst.data"  → "sstable_0_123_1"
+	// singleFile=false: "sstable_0_123_1.data"       → strip ".data"      → "sstable_0_123_1"
 	var sentinel string
 	if singleFile {
-		sentinel = ".sst.data_section"
+		sentinel = ".sst.data"
 	} else {
 		sentinel = ".data"
 	}
 
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), sentinel) {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, sentinel) {
 			continue
 		}
 
-		// base = e.g. "sstable_1_1771267826870877100.sst" (singleFile)
-		//          or "sstable_1_1771267826870877100"      (multiFile)
-		base := strings.TrimSuffix(e.Name(), sentinel)
-		fullPath := filepath.Join(dir, base)
+		// Clean base name, e.g. "sstable_0_1234567890_1"
+		baseName := strings.TrimSuffix(name, sentinel)
+		fullPath := filepath.Join(dir, baseName)
 
-		// Parse level from "sstable_<level>_<timestamp>[.sst]"
-		// Split on "_", second token is the level number.
+		// Parse level: "sstable_<level>_<timestamp>_<counter>"
+		// SplitN limit=3 gives ["sstable", "<level>", "<rest>"]
 		li := 0
-		parts := strings.SplitN(base, "_", 3)
+		parts := strings.SplitN(baseName, "_", 3)
 		if len(parts) >= 2 {
 			fmt.Sscanf(parts[1], "%d", &li)
 		}
@@ -273,7 +268,7 @@ func (t *Tree) loadFromDisk() error {
 			li = 0
 		}
 
-		// Build a temporary handle just to get the correct index path.
+		// Build a temporary handle to get the correct index path.
 		tmp := newHandle(li, fullPath, "", "", 0, singleFile)
 		min, max := indexKeyRange(t.bm, tmp.IndexPath())
 
@@ -283,11 +278,10 @@ func (t *Tree) loadFromDisk() error {
 		}
 
 		t.levels[li].add(newHandle(li, fullPath, min, max, sizeB, singleFile))
+		fmt.Printf("[lsm] loaded SSTable level=%d path=%s min=%q max=%q\n", li, fullPath, min, max)
 	}
 	return nil
 }
-
-// ─── Accessors used by Compactor implementations ──────────────────────────────
 
 // Levels returns the slice of levels (needed by Compactor.Compact).
 func (t *Tree) Levels() []*Level { return t.levels }

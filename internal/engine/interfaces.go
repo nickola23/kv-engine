@@ -53,7 +53,7 @@ type SSTableReader interface {
 	Get(key string) (types.Record, bool, error)
 	PrefixScan(prefix string) ([]types.Record, error)
 	RangeScan(min string, max string) ([]types.Record, error)
-	ValidateMerkle() error
+	ValidateMerkle(string, bool) (bool, int, error)
 }
 
 type SSTableHandle interface {

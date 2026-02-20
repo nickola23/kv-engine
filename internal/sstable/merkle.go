@@ -6,96 +6,47 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
-	"os"
+	"io"
 )
 
+// MerkleTree holds the root hash and all leaf hashes.
+// Each leaf corresponds to one data block (hashed after compression).
+//
+// On-disk layout (via Block Manager):
+//   [varint: leaf_count]
+//   [varint: hash_len][hash_bytes] × leaf_count
+//
+// The root is recomputed from the leaves on read and is never stored
+// explicitly, because it can always be derived deterministically.
 type MerkleTree struct {
 	Root   []byte
 	Leaves [][]byte
 }
 
+// merkleHash computes SHA-256 of data.
 func merkleHash(data []byte) []byte {
 	sum := sha256.Sum256(data)
 	return sum[:]
 }
 
-func BuildMerkleFromData(path string) (*MerkleTree, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	var leaves [][]byte
-
-	for { // read block size
-		blockSize, err := encoding.DecodeUvarint(f)
-		if err != nil {
-			break
-		}
-
-		block := make([]byte, blockSize)
-		if _, err := f.Read(block); err != nil {
-			return nil, err
-		}
-
-		hash := merkleHash(block)
-		leaves = append(leaves, hash)
-	}
-
-	root := buildMerkleRoot(leaves)
-
-	return &MerkleTree{
-		Root:   root,
-		Leaves: leaves,
-	}, nil
-}
-
-func BuildMerkleFromDataViaBlockManager(path string, blockMgr *block.FileBlockManager) (*MerkleTree, error) {
-	var leaves [][]byte
-	blockID := block.BlockID(0)
-
-	// Read all blocks and compute hashes
-	for {
-		blockData, err := blockMgr.ReadBlock(path, blockID)
-		if err != nil {
-			break // End of file
-		}
-
-		hash := merkleHash(blockData)
-		leaves = append(leaves, hash)
-		blockID++
-	}
-
-	if len(leaves) == 0 {
-		return nil, fmt.Errorf("no data blocks found")
-	}
-
-	root := buildMerkleRoot(leaves)
-
-	return &MerkleTree{
-		Root:   root,
-		Leaves: leaves,
-	}, nil
-}
-
+// buildMerkleRoot computes the root of a Merkle tree from the given leaves.
+// If the number of nodes at any level is odd, the last node is paired with itself.
 func buildMerkleRoot(leaves [][]byte) []byte {
 	if len(leaves) == 0 {
 		return nil
 	}
-	nodes := leaves
+	nodes := make([][]byte, len(leaves))
+	copy(nodes, leaves)
 
 	for len(nodes) > 1 {
 		var level [][]byte
 		for i := 0; i < len(nodes); i += 2 {
 			left := nodes[i]
-			var right []byte
+			right := left // duplicate last node if count is odd
 			if i+1 < len(nodes) {
 				right = nodes[i+1]
-			} else {
-				right = left
 			}
-			combined := append(left, right...)
+			combined := append(left, right...) //nolint:gocritic
 			level = append(level, merkleHash(combined))
 		}
 		nodes = level
@@ -103,37 +54,42 @@ func buildMerkleRoot(leaves [][]byte) []byte {
 	return nodes[0]
 }
 
-func (m *MerkleTree) WriteTo(path string) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
+// BuildMerkleFromDataViaBlockManager builds a Merkle tree by reading all data
+// blocks from the given path and hashing each raw block (including the
+// compressed-size header). This is what gets stored in the .merkle file.
+func BuildMerkleFromDataViaBlockManager(path string, blockMgr *block.FileBlockManager) (*MerkleTree, error) {
+	var leaves [][]byte
+	blockID := block.BlockID(0)
 
-	if err := encoding.EncodeUvarint(f, uint64(len(m.Leaves))); err != nil {
-		return err
+	for {
+		blockData, err := blockMgr.ReadBlock(path, blockID)
+		if err != nil {
+			break // No more blocks.
+		}
+		leaves = append(leaves, merkleHash(blockData))
+		blockID++
 	}
 
-	for _, h := range m.Leaves {
-		if err := encoding.EncodeUvarint(f, uint64(len(h))); err != nil {
-			return err
-		}
-		if _, err := f.Write(h); err != nil {
-			return err
-		}
+	if len(leaves) == 0 {
+		return nil, fmt.Errorf("no data blocks found at %s", path)
 	}
-	return nil
+
+	return &MerkleTree{
+		Root:   buildMerkleRoot(leaves),
+		Leaves: leaves,
+	}, nil
 }
 
+// WriteToViaBlockManager serializes the Merkle tree through the Block Manager.
 func (m *MerkleTree) WriteToViaBlockManager(path string, blockMgr *block.FileBlockManager) error {
 	var buf bytes.Buffer
 
-	// Write leaf count
+	// Number of leaves.
 	if err := encoding.EncodeUvarint(&buf, uint64(len(m.Leaves))); err != nil {
 		return err
 	}
 
-	// Write all leaves
+	// Each leaf: [varint: len][hash_bytes].
 	for _, h := range m.Leaves {
 		if err := encoding.EncodeUvarint(&buf, uint64(len(h))); err != nil {
 			return err
@@ -141,7 +97,6 @@ func (m *MerkleTree) WriteToViaBlockManager(path string, blockMgr *block.FileBlo
 		buf.Write(h)
 	}
 
-	// Write in blocks
 	data := buf.Bytes()
 	blockSize := int(blockMgr.BlockSize())
 	blockID := block.BlockID(0)
@@ -151,72 +106,74 @@ func (m *MerkleTree) WriteToViaBlockManager(path string, blockMgr *block.FileBlo
 		if end > len(data) {
 			end = len(data)
 		}
-
-		chunk := data[offset:end]
-		if err := blockMgr.WriteBlock(path, blockID, chunk); err != nil {
-			return err
+		if err := blockMgr.WriteBlock(path, blockID, data[offset:end]); err != nil {
+			return fmt.Errorf("failed to write merkle block %d: %w", blockID, err)
 		}
 		blockID++
 	}
-
 	return nil
 }
 
-func ReadMerkle(path string) (*MerkleTree, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	n, err := encoding.DecodeUvarint(f)
-	if err != nil {
-		return nil, err
-	}
-
-	var leaves [][]byte
-	for i := uint64(0); i < n; i++ {
-		l, err := encoding.DecodeUvarint(f)
+// ReadMerkleTreeViaBlockManager deserializes a Merkle tree written by
+// WriteToViaBlockManager. The root is recomputed from the recovered leaves.
+func ReadMerkleTreeViaBlockManager(path string, blockMgr *block.FileBlockManager) (*MerkleTree, error) {
+	// Read all blocks into a single byte slice.
+	var allData []byte
+	blockID := block.BlockID(0)
+	for {
+		blockData, err := blockMgr.ReadBlock(path, blockID)
 		if err != nil {
-			return nil, err
+			break
 		}
-		h := make([]byte, l)
-		if _, err := f.Read(h); err != nil {
-			return nil, err
+		allData = append(allData, blockData...)
+		blockID++
+	}
+
+	if len(allData) == 0 {
+		return nil, fmt.Errorf("no merkle data found at %s", path)
+	}
+
+	reader := bytes.NewReader(allData)
+
+	// Read leaf count.
+	n, err := encoding.DecodeUvarint(reader)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read merkle leaf count: %w", err)
+	}
+
+	leaves := make([][]byte, 0, n)
+	for i := uint64(0); i < n; i++ {
+		hashLen, err := encoding.DecodeUvarint(reader)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read merkle hash length for leaf %d: %w", i, err)
+		}
+		h := make([]byte, hashLen)
+		if _, err := io.ReadFull(reader, h); err != nil {
+			return nil, fmt.Errorf("failed to read merkle hash for leaf %d: %w", i, err)
 		}
 		leaves = append(leaves, h)
 	}
-	root := buildMerkleRoot(leaves)
+
 	return &MerkleTree{
-		Root:   root,
+		Root:   buildMerkleRoot(leaves),
 		Leaves: leaves,
 	}, nil
 }
 
-func (m *MerkleTree) ValidateData(path string) (bool, int, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return false, -1, err
-	}
-	defer f.Close()
-
-	index := 0
-	for {
-		blockSize, err := encoding.DecodeUvarint(f)
+// ValidateDataViaBlockManager validates the data file against this Merkle tree.
+// It reads each data block, hashes it, and compares it against the stored leaf
+// hash. Returns (true, -1, nil) if all blocks match, or (false, blockIndex, nil)
+// if a mismatch is detected at blockIndex.
+func (m *MerkleTree) ValidateDataViaBlockManager(dataPath string, blockMgr *block.FileBlockManager) (bool, int, error) {
+	for i, expectedHash := range m.Leaves {
+		blockData, err := blockMgr.ReadBlock(dataPath, block.BlockID(i))
 		if err != nil {
-			break
+			return false, i, fmt.Errorf("failed to read data block %d during validation: %w", i, err)
 		}
-
-		block := make([]byte, blockSize)
-		if _, err := f.Read(block); err != nil {
-			return false, -1, err
+		actualHash := merkleHash(blockData)
+		if !bytes.Equal(actualHash, expectedHash) {
+			return false, i, nil
 		}
-		hash := merkleHash(block)
-
-		if !bytes.Equal(hash, m.Leaves[index]) {
-			return false, index, nil
-		}
-		index++
 	}
 	return true, -1, nil
 }
