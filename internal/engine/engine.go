@@ -15,7 +15,6 @@ import (
 type KVEngine struct {
 	// Core components
 	wal      *wal.WAL
-	memtable Memtable
 	lsmTree  LSMTree
 	cache    Cache
 	blockMgr *block.FileBlockManager
@@ -91,6 +90,12 @@ func (e *KVEngine) PutWithTTL(key string, value []byte, ttl int64) error {
 	walRecord := wal.NewRecord(key, value, false)
 	if err := e.wal.Append(walRecord); err != nil {
 		return types.New(types.ErrWAL, "Put", fmt.Errorf("WAL append failed: %w", err))
+	}
+
+	if e.activeMemtable.IsFull() {
+		if err := e.performFlush(); err != nil {
+			return types.New(types.ErrInternal, "Put", fmt.Errorf("flush failed: %w", err))
+		}
 	}
 
 	// WRITE PATH Step 2: Add to active Memtable
@@ -193,6 +198,12 @@ func (e *KVEngine) Delete(key string) error {
 	walRecord := wal.NewRecord(key, nil, true)
 	if err := e.wal.Append(walRecord); err != nil {
 		return types.New(types.ErrWAL, "Delete", fmt.Errorf("WAL append failed: %w", err))
+	}
+
+	if e.activeMemtable.IsFull() {
+		if err := e.performFlush(); err != nil {
+			return types.New(types.ErrInternal, "Put", fmt.Errorf("flush failed: %w", err))
+		}
 	}
 
 	if err := e.activeMemtable.Put(key, nil, true, 0); err != nil {

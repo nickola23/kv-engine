@@ -232,14 +232,16 @@ func searchTable(bm *block.FileBlockManager, blockSize int, h *Handle, key strin
 	filterPath := h.FilterPath()
 	bloom, err := sstable.ReadBloomFilterViaBlockManager(filterPath, bm)
 	if err != nil {
-		fmt.Printf("[searchTable] bloom read ERROR: %v, skipping bloom check\n", err)
+		//fmt.Printf("[searchTable] bloom read ERROR: %v, skipping bloom check\n", err)
 	} else {
-		fmt.Printf("[searchTable] bloom filter loaded, bitset size: %d bytes\n", len(bloom.Bitset()))
+		//fmt.Printf("[searchTable] bloom filter loaded, bitset size: %d bytes\n", len(bloom.Bitset()))
 		if !bloom.MightContain(key) {
-			fmt.Printf("[searchTable] bloom says NOT present\n")
+			//fmt.Printf("[searchTable] bloom says NOT present\n")
 			return types.Record{}, false, nil
+		} else {
+			//fmt.Printf("[searchTable] bloom says MAYBE present\n")
 		}
-		fmt.Printf("[searchTable] bloom says MAYBE present\n")
+		// fmt.Printf("[searchTable] bloom says MAYBE present\n")
 	}
 
 	// 2. Index scan — find the data-file byte offset for key.
