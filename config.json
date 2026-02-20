@@ -12,7 +12,7 @@
     "EnableCRC": true
   },
   "Memtable": {
-    "Implementation": "skiplist",
+    "Implementation": "hashmap",
     "MaxEntries": 2,
     "TableCount": 2
   },

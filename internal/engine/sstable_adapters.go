@@ -37,6 +37,7 @@ func (w *EngineSSTableWriter) Write(records []types.Record) (SSTableHandle, erro
 		Config:    *w.config,
 		BlockMgr:  w.blockMgr,
 		SSTableID: *w.counter,
+		Level: 0,
 	}
 	*w.counter++
 

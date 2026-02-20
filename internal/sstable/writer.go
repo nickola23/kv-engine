@@ -26,6 +26,7 @@ type FlushConfig struct {
 	Config    config.Config
 	BlockMgr  *block.FileBlockManager
 	SSTableID int // monotonically increasing ID, used in the file name
+	Level     int
 }
 
 // Flush writes sorted records to an SSTable (multi-file or single-file layout
@@ -39,7 +40,7 @@ func Flush(fc FlushConfig) (*SSTableHandle, error) {
 	timestamp := time.Now().UnixNano()
 	basePath := filepath.Join(
 		fc.Config.Paths.SSTableDir,
-		fmt.Sprintf("sstable_%d_%d", fc.SSTableID, timestamp),
+		fmt.Sprintf("sstable_%d_%d_%d", fc.Level, timestamp, fc.SSTableID),
 	)
 
 	handle := &SSTableHandle{

@@ -181,12 +181,15 @@ func (w *WAL) Replay() ([]types.Record, error) {
 	var records []types.Record
 
 	for i := range w.segments {
+		fmt.Printf("DEBUG Replay segment[%d]: id=%d curBlocks=%d\n",
+            i, w.segments[i].id, w.segments[i].curBlocks)
+
 		blockIdx := uint64(0)
 		for blockIdx < w.segments[i].curBlocks {
 			rec, blocksRead, err := w.segments[i].ReadRecord(blockIdx)
 			if err != nil {
-				// Skip corrupted/invalid record and move to the next segment
-				break
+				fmt.Printf("DEBUG Replay: ReadRecord error at block %d: %v\n", blockIdx, err)
+                break
 			}
 
 			records = append(records, types.Record{

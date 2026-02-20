@@ -299,13 +299,13 @@ func handlePut(kvEngine *engine.KVEngine, parts []string) error {
 		err = kvEngine.PutWithTTL(key, value, ttlNanos)
 
 		if err == nil {
-			fmt.Printf("✓ Successfully stored key '%s' (expires in %d seconds)\n", key, ttlSeconds)
+			fmt.Printf("Successfully stored key '%s' (expires in %d seconds)\n", key, ttlSeconds)
 		}
 	} else {
 		err = kvEngine.Put(key, value)
 
 		if err == nil {
-			fmt.Printf("✓ Successfully stored key '%s'\n", key)
+			fmt.Printf("Successfully stored key '%s'\n", key)
 		}
 	}
 
@@ -352,7 +352,7 @@ func handleDelete(kvEngine *engine.KVEngine, parts []string) error {
 		return err
 	}
 
-	fmt.Printf("✓ Successfully deleted key '%s'\n", key)
+	fmt.Printf("Successfully deleted key '%s'\n", key)
 	return nil
 }
 
@@ -495,7 +495,7 @@ func handlePrefixIterate(kvEngine *engine.KVEngine, parts []string) error {
 		case "next", "n":
 			record, err := iter.Next()
 			if err != nil {
-				fmt.Println("✓ End of iteration reached")
+				fmt.Println("End of iteration reached")
 				iter.Stop()
 				return nil
 			}
@@ -505,7 +505,7 @@ func handlePrefixIterate(kvEngine *engine.KVEngine, parts []string) error {
 
 		case "stop", "s", "exit", "quit":
 			iter.Stop()
-			fmt.Printf("✓ Iterator closed. Total items retrieved: %d\n", count)
+			fmt.Printf("Iterator closed. Total items retrieved: %d\n", count)
 			return nil
 
 		case "help", "?":
@@ -553,7 +553,7 @@ func handleRangeIterate(kvEngine *engine.KVEngine, parts []string) error {
 		case "next", "n":
 			record, err := iter.Next()
 			if err != nil {
-				fmt.Println("✓ End of iteration reached")
+				fmt.Println("End of iteration reached")
 				iter.Stop()
 				return nil
 			}
@@ -563,7 +563,7 @@ func handleRangeIterate(kvEngine *engine.KVEngine, parts []string) error {
 
 		case "stop", "s", "exit", "quit":
 			iter.Stop()
-			fmt.Printf("✓ Iterator closed. Total items retrieved: %d\n", count)
+			fmt.Printf("Iterator closed. Total items retrieved: %d\n", count)
 			return nil
 
 		case "help", "?":
@@ -612,11 +612,11 @@ func handleBatchWrite(kvEngine *engine.KVEngine, parts []string) error {
 				return err
 			}
 
-			fmt.Printf("✓ Successfully committed %d operations\n", len(records))
+			fmt.Printf("Successfully committed %d operations\n", len(records))
 			return nil
 
 		case "abort", "cancel":
-			fmt.Println("✗ Batch write aborted")
+			fmt.Println("Batch write aborted")
 			return nil
 
 		case "list":
@@ -660,7 +660,7 @@ func handleBatchWrite(kvEngine *engine.KVEngine, parts []string) error {
 
 			records = append(records, record)
 
-			fmt.Printf("  ✓ Queued: %s = %s (total: %d)\n", key, formatValue(value), len(records))
+			fmt.Printf("  Queued: %s = %s (total: %d)\n", key, formatValue(value), len(records))
 		}
 	}
 }
@@ -682,7 +682,7 @@ func handleDeleteRange(kvEngine *engine.KVEngine, parts []string) error {
 	response = strings.TrimSpace(strings.ToLower(response))
 
 	if response != "yes" {
-		fmt.Println("✗ Deletion cancelled")
+		fmt.Println("Deletion cancelled")
 		return nil
 	}
 
@@ -690,7 +690,7 @@ func handleDeleteRange(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("delete range failed: %w", err)
 	}
 
-	fmt.Println("✓ Range deletion completed successfully")
+	fmt.Println("Range deletion completed successfully")
 	return nil
 }
 
@@ -730,7 +730,7 @@ func handleBloomCreate(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("failed to create bloom filter: %w", err)
 	}
 
-	fmt.Printf("✓ Bloom filter '%s' created (expected=%d, fp_ppm=%d)\n", name, expectedSize, fpPPM)
+	fmt.Printf("Bloom filter '%s' created (expected=%d, fp_ppm=%d)\n", name, expectedSize, fpPPM)
 	return nil
 }
 
@@ -746,7 +746,7 @@ func handleBloomAdd(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("failed to add to bloom filter: %w", err)
 	}
 
-	fmt.Printf("✓ Added '%s' to bloom filter '%s'\n", string(element), name)
+	fmt.Printf("Added '%s' to bloom filter '%s'\n", string(element), name)
 	return nil
 }
 
@@ -764,9 +764,9 @@ func handleBloomCheck(kvEngine *engine.KVEngine, parts []string) error {
 	}
 
 	if result == 1 {
-		fmt.Printf("✓ Element '%s' MIGHT be in the set\n", string(element))
+		fmt.Printf("Element '%s' MIGHT be in the set\n", string(element))
 	} else {
-		fmt.Printf("✗ Element '%s' is DEFINITELY NOT in the set\n", string(element))
+		fmt.Printf("Element '%s' is DEFINITELY NOT in the set\n", string(element))
 	}
 
 	return nil
@@ -783,7 +783,7 @@ func handleBloomDelete(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("failed to delete bloom filter: %w", err)
 	}
 
-	fmt.Printf("✓ Bloom filter '%s' deleted\n", name)
+	fmt.Printf("Bloom filter '%s' deleted\n", name)
 	return nil
 }
 
@@ -817,7 +817,7 @@ func handleCMSCreate(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("failed to create count-min sketch: %w", err)
 	}
 
-	fmt.Printf("✓ Count-Min Sketch '%s' created (epsilon=%d, delta=%d)\n", name, epsilon, delta)
+	fmt.Printf("Count-Min Sketch '%s' created (epsilon=%d, delta=%d)\n", name, epsilon, delta)
 	return nil
 }
 
@@ -833,7 +833,7 @@ func handleCMSAdd(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("failed to add to count-min sketch: %w", err)
 	}
 
-	fmt.Printf("✓ Incremented count for '%s' in CMS '%s'\n", string(element), name)
+	fmt.Printf("Incremented count for '%s' in CMS '%s'\n", string(element), name)
 	return nil
 }
 
@@ -865,7 +865,7 @@ func handleCMSDelete(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("failed to delete count-min sketch: %w", err)
 	}
 
-	fmt.Printf("✓ Count-Min Sketch '%s' deleted\n", name)
+	fmt.Printf("Count-Min Sketch '%s' deleted\n", name)
 	return nil
 }
 
@@ -892,7 +892,7 @@ func handleHLLCreate(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("failed to create hyperloglog: %w", err)
 	}
 
-	fmt.Printf("✓ HyperLogLog '%s' created (precision=%d)\n", name, precision)
+	fmt.Printf("HyperLogLog '%s' created (precision=%d)\n", name, precision)
 	return nil
 }
 
@@ -908,7 +908,7 @@ func handleHLLAdd(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("failed to add to hyperloglog: %w", err)
 	}
 
-	fmt.Printf("✓ Added '%s' to HyperLogLog '%s'\n", string(element), name)
+	fmt.Printf("Added '%s' to HyperLogLog '%s'\n", string(element), name)
 	return nil
 }
 
@@ -939,7 +939,7 @@ func handleHLLDelete(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("failed to delete hyperloglog: %w", err)
 	}
 
-	fmt.Printf("✓ HyperLogLog '%s' deleted\n", name)
+	fmt.Printf("HyperLogLog '%s' deleted\n", name)
 	return nil
 }
 
@@ -968,7 +968,7 @@ func handleSimHashStore(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("failed to store simhash fingerprint: %w", err)
 	}
 
-	fmt.Printf("✓ SimHash fingerprint stored as '%s'\n", name)
+	fmt.Printf("SimHash fingerprint stored as '%s'\n", name)
 	return nil
 }
 
@@ -1019,7 +1019,7 @@ func handleSync(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("sync failed: %w", err)
 	}
 
-	fmt.Println("✓ WAL synced successfully")
+	fmt.Println("WAL synced successfully")
 	return nil
 }
 
@@ -1029,7 +1029,7 @@ func handleFlush(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("flush failed: %w", err)
 	}
 
-	fmt.Println("✓ Memtable flushed successfully")
+	fmt.Println("Memtable flushed successfully")
 	return nil
 }
 
@@ -1039,7 +1039,7 @@ func handleCompact(kvEngine *engine.KVEngine, parts []string) error {
 		return fmt.Errorf("compaction failed: %w", err)
 	}
 
-	fmt.Println("✓ Compaction completed successfully")
+	fmt.Println("Compaction completed successfully")
 	return nil
 }
 
