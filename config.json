@@ -50,8 +50,8 @@
   },
   "RateLimit": {
     "Enabled": true,
-    "Tokens": 100,
-    "RefillIntervalMs": 1000
+    "Tokens": 2,
+    "RefillIntervalMs": 100
   },
   "Backup": {
     "Enabled": false

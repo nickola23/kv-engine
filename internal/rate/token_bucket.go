@@ -4,6 +4,7 @@ import (
 	"KVengine-NASP/pkg/types"
 	"encoding/binary"
 	"time"
+	"fmt"
 )
 
 type TokenBucket struct {
@@ -23,6 +24,10 @@ func NewTokenBucket(capacity int, refillInterval time.Duration) *TokenBucket {
 	}
 }
 
+func (tb *TokenBucket) SetRefillInterval(i time.Duration) {
+	tb.refillInterval = i
+}
+
 // Reffils token bucket to full capacity if the refill interval has elapsed.
 func (tb *TokenBucket) refill() {
 	now := time.Now()
@@ -36,6 +41,7 @@ func (tb *TokenBucket) refill() {
 // Allow checks if a token is available and deducts it if so
 // Returning true if the request is allowed.
 func (tb *TokenBucket) Allow() bool {
+	fmt.Println("TOKENS:", tb.tokens)
 	tb.refill()
 
 	if tb.tokens > 0 {
