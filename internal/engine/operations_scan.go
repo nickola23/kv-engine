@@ -20,7 +20,11 @@ func (e *KVEngine) PrefixScan(prefix string, pageNumber int, pageSize int) ([]ty
 	if err != nil {
 		return nil, types.New(types.ErrSSTable, "PrefixScan", fmt.Errorf("LSM prefix scan failed: %w", err))
 	}
-	allRecords = append(allRecords, lsmRecords...)
+	for _, r := range lsmRecords {
+		if !isSystemKey(r.Key) {
+			allRecords = append(allRecords, r)
+		}
+	}
 
 	// Merge and filter
 	mergedRecords := e.mergeRecords(allRecords)
@@ -42,7 +46,11 @@ func (e *KVEngine) RangeScan(min string, max string, pageNumber int, pageSize in
 	if err != nil {
 		return nil, types.New(types.ErrSSTable, "RangeScan", fmt.Errorf("LSM range scan failed: %w", err))
 	}
-	allRecords = append(allRecords, lsmRecords...)
+	for _, r := range lsmRecords {
+		if !isSystemKey(r.Key) {
+			allRecords = append(allRecords, r)
+		}
+	}
 
 	mergedRecords := e.mergeRecords(allRecords)
 	filteredRecords := e.filterRecords(mergedRecords)

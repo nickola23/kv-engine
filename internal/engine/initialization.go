@@ -63,18 +63,25 @@ func (e *KVEngine) initialize() error {
 
 	e.sstableWriter = NewEngineSSTableWriter(e.config, e.blockMgr, &e.sstableCounter)
 	e.sstableReader = NewEngineSSTableReader(e.config, e.blockMgr)
-
-	if e.config.RateLimit.Enabled {
-		e.rateLimiter = rate.NewTokenBucket(
-			e.config.RateLimit.Tokens,
-			time.Duration(e.config.RateLimit.RefillIntervalMs)*time.Millisecond,
-		)
-	}
+	
 
 	// WAL replay — restores the memtable from the previous session.
 	// This now works correctly because we use OpenWAL above.
 	if err := e.replayWAL(); err != nil {
 		return types.New(types.ErrWAL, "initialize", fmt.Errorf("failed to replay WAL: %w", err))
+	}
+
+	if err := e.loadTokenBucket(); err != nil {
+		if err.Error() == "tocken_bucket not found" {
+			if e.config.RateLimit.Enabled {
+				e.rateLimiter = rate.NewTokenBucket(
+					e.config.RateLimit.Tokens,
+					time.Duration(e.config.RateLimit.RefillIntervalMs)*time.Millisecond,
+				)
+			}
+		} else{
+			return types.New(types.ErrInternal, "initialize", fmt.Errorf("failed to load token bucket: %w", err))
+		}
 	}
 
 	return nil
