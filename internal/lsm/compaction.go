@@ -96,7 +96,7 @@ func (c *SizeTieredCompactor) Compact(t *Tree, li int) error {
 	if c.ShouldCompact(next) {
 		if err := c.Compact(t, li+1); err != nil {
 			// Log but do not fail the primary compaction.
-			fmt.Printf("[lsm] size-tiered cascade warning at level %d: %v\n", li+1, err)
+			// fmt.Printf("[lsm] size-tiered cascade warning at level %d: %v\n", li+1, err)
 		}
 	}
 	return nil
@@ -215,7 +215,7 @@ func (c *LeveledCompactor) Compact(t *Tree, li int) error {
 	// Cascade.
 	if c.ShouldCompact(next) {
 		if err := c.Compact(t, li+1); err != nil {
-			fmt.Printf("[lsm] leveled cascade warning at level %d: %v\n", li+1, err)
+			// fmt.Printf("[lsm] leveled cascade warning at level %d: %v\n", li+1, err)
 		}
 	}
 	return nil

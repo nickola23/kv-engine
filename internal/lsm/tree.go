@@ -278,7 +278,7 @@ func (t *Tree) loadFromDisk() error {
 		}
 
 		t.levels[li].add(newHandle(li, fullPath, min, max, sizeB, singleFile))
-		fmt.Printf("[lsm] loaded SSTable level=%d path=%s min=%q max=%q\n", li, fullPath, min, max)
+		// fmt.Printf("[lsm] loaded SSTable level=%d path=%s min=%q max=%q\n", li, fullPath, min, max)
 	}
 	return nil
 }

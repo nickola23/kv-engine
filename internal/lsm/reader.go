@@ -224,7 +224,7 @@ func readAllRecords(bm *block.FileBlockManager, dataPath string, blockSize int) 
 // of the data block start in the .data file (field name changed from Offset to
 // DataOffset in sstable.IndexEntry after the sstable rewrite).
 func searchTable(bm *block.FileBlockManager, blockSize int, h *Handle, key string) (types.Record, bool, error) {
-	fmt.Printf("[searchTable] path=%q key=%q singleFile=%v\n", h.path, key, h.singleFile)
+	// fmt.Printf("[searchTable] path=%q key=%q singleFile=%v\n", h.path, key, h.singleFile)
 
 	// 1. Bloom filter — skip if key is definitely absent.
 	//    k is now stored inside the filter file header (16-byte header: bitset_size + k),
@@ -249,7 +249,7 @@ func searchTable(bm *block.FileBlockManager, blockSize int, h *Handle, key strin
 	//    IndexEntry.DataOffset is the byte offset in the .data file (renamed from .Offset).
 	ir, err := sstable.NewIndexReader(h.IndexPath(), bm)
 	if err != nil {
-		fmt.Printf("[searchTable] index open ERROR: %v\n", err)
+		// fmt.Printf("[searchTable] index open ERROR: %v\n", err)
 		return types.Record{}, false, nil
 	}
 	defer ir.Close()
@@ -258,10 +258,10 @@ func searchTable(bm *block.FileBlockManager, blockSize int, h *Handle, key strin
 	for {
 		entry, err := ir.Read()
 		if err != nil {
-			fmt.Printf("[searchTable] index scan complete, dataOffset=%d\n", dataOffset)
+			// fmt.Printf("[searchTable] index scan complete, dataOffset=%d\n", dataOffset)
 			break // io.EOF or padding sentinel
 		}
-		fmt.Printf("[searchTable] index entry key=%q dataOffset=%d\n", entry.Key, entry.DataOffset)
+		// fmt.Printf("[searchTable] index entry key=%q dataOffset=%d\n", entry.Key, entry.DataOffset)
 		if entry.Key <= key {
 			// Keep updating: last entry with key ≤ target is the one we want.
 			dataOffset = entry.DataOffset
@@ -271,7 +271,7 @@ func searchTable(bm *block.FileBlockManager, blockSize int, h *Handle, key strin
 		}
 	}
 	if dataOffset < 0 {
-		fmt.Printf("[searchTable] no index entry found for key\n")
+		// fmt.Printf("[searchTable] no index entry found for key\n")
 		return types.Record{}, false, nil
 	}
 

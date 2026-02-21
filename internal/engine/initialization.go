@@ -111,7 +111,7 @@ func (e *KVEngine) replayWAL() error {
 		return types.New(types.ErrWAL, "replayWAL", err)
 	}
 
-	fmt.Printf("DEBUG replayWAL: got %d records from WAL\n", len(records))
+	// fmt.Printf("DEBUG replayWAL: got %d records from WAL\n", len(records))
 	for _, walRecord := range records {
 		tombstone := len(walRecord.Value) == 0
 		ttl := int64(0)
