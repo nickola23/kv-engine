@@ -50,7 +50,7 @@ func (sm *SnapshotManager) Create() uint64 {
 		return 0
 	}
 
-	// Create a deep copy of the data (WITHOUT TTL if not in your Record)
+	// Deep copy of the data so later writes cannot change the snapshot.
 	dataCopy := make(map[string]types.Record, len(data))
 	for k, v := range data {
 		// Copy the record (Value is []byte, need deep copy)
@@ -62,7 +62,7 @@ func (sm *SnapshotManager) Create() uint64 {
 			Value:     valueCopy,
 			Tombstone: v.Tombstone,
 			Timestamp: v.Timestamp,
-			// NO TTL field - remove if not in your types.Record
+			TTL:       v.TTL,
 		}
 	}
 
@@ -164,7 +164,7 @@ func (sm *SnapshotManager) GetSnapshot(snapshotID uint64) (map[string]types.Reco
 	snapshot.mu.RLock()
 	defer snapshot.mu.RUnlock()
 
-	// Return a copy (WITHOUT TTL if not in your Record)
+	// Return a deep copy.
 	result := make(map[string]types.Record, len(snapshot.data))
 	for k, v := range snapshot.data {
 		valueCopy := make([]byte, len(v.Value))
@@ -175,7 +175,7 @@ func (sm *SnapshotManager) GetSnapshot(snapshotID uint64) (map[string]types.Reco
 			Value:     valueCopy,
 			Tombstone: v.Tombstone,
 			Timestamp: v.Timestamp,
-			// NO TTL field
+			TTL:       v.TTL,
 		}
 	}
 
