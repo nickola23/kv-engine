@@ -2,251 +2,253 @@ package sstable
 
 import (
 	"KVengine-NASP/internal/block"
-	"KVengine-NASP/internal/config"
+	"KVengine-NASP/internal/sstable/encoding"
 	"KVengine-NASP/pkg/types"
+	"bytes"
+	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
-	"time"
 )
 
-// SSTableHandle contains metadata about a written SSTable.
-type SSTableHandle struct {
-	BasePath   string
-	MinKey     string
-	MaxKey     string
-	Timestamp  int64
-	SingleFile bool
-}
-
-// FlushConfig carries everything needed to write records to a new SSTable.
-type FlushConfig struct {
-	Records   []types.Record
-	Config    config.Config
-	BlockMgr  *block.FileBlockManager
-	SSTableID int // monotonically increasing ID, used in the file name
-	Level     int
-}
-
-// Flush writes sorted records to an SSTable (multi-file or single-file layout
-// depending on fc.Config.SSTable.SingleFile).
-// Records MUST be sorted by key before calling Flush.
-func Flush(fc FlushConfig) (*SSTableHandle, error) {
-	if len(fc.Records) == 0 {
-		return nil, fmt.Errorf("no records to flush")
-	}
-
-	timestamp := time.Now().UnixNano()
-	basePath := filepath.Join(
-		fc.Config.Paths.SSTableDir,
-		fmt.Sprintf("sstable_%d_%d_%d", fc.Level, timestamp, fc.SSTableID),
-	)
-
-	handle := &SSTableHandle{
-		BasePath:   basePath,
-		MinKey:     fc.Records[0].Key,
-		MaxKey:     fc.Records[len(fc.Records)-1].Key,
-		Timestamp:  timestamp,
-		SingleFile: fc.Config.SSTable.SingleFile,
-	}
-
-	if fc.Config.SSTable.SingleFile {
-		return handle, flushSingleFile(fc, basePath)
-	}
-	return handle, flushMultiFile(fc, basePath)
-}
-
-// flushMultiFile writes the SSTable as five separate files:
-//   <base>.data    — data blocks
-//   <base>.index   — index entries (key → data byte offset)
-//   <base>.summary — sampled index entries (key → index byte offset) + min/max header
-//   <base>.filter  — bloom filter
-//   <base>.merkle  — merkle tree of data block hashes
-//   <base>.toc.txt — table-of-contents listing all component paths
-func flushMultiFile(fc FlushConfig, basePath string) error {
-	dataPath    := basePath + ".data"
-	indexPath   := basePath + ".index"
-	summaryPath := basePath + ".summary"
-	filterPath  := basePath + ".filter"
-	merklePath  := basePath + ".merkle"
-
-	// --- 1. Open all writers ---
-	dataWriter, err := NewDataWriter(dataPath, fc.Config.SSTable.BlockSizeKB, fc.BlockMgr)
-	if err != nil {
-		return fmt.Errorf("data writer: %w", err)
-	}
-
-	indexWriter, err := NewIndexWriter(indexPath, fc.BlockMgr)
-	if err != nil {
-		return fmt.Errorf("index writer: %w", err)
-	}
-
-	summaryWriter, err := NewSummaryWriter(summaryPath, fc.Config.SSTable.SummaryStep, fc.BlockMgr)
-	if err != nil {
-		return fmt.Errorf("summary writer: %w", err)
-	}
-
-	// Bloom filter sized for the actual number of records with ~1% false-positive rate.
-	bloom := NewBloomFilterOptimal(len(fc.Records), 0.01)
-
-	// --- 2. Write all records ---
-	for _, rec := range fc.Records {
-		// Before writing to the index, capture the current index byte offset
-		// so the summary can record where this entry will land in the index file.
-		indexOffset := indexWriter.CurrentByteOffset()
-
-		// Write record to data; get the data block byte offset.
-		dataOffset, err := dataWriter.Write(rec)
-		if err != nil {
-			return fmt.Errorf("data write for key %q: %w", rec.Key, err)
-		}
-
-		// Write (key → dataOffset) to index.
-		if err := indexWriter.Write(rec.Key, dataOffset); err != nil {
-			return fmt.Errorf("index write for key %q: %w", rec.Key, err)
-		}
-
-		// Write sampled (key → indexOffset) to summary.
-		if err := summaryWriter.MaybeWrite(rec.Key, indexOffset); err != nil {
-			return fmt.Errorf("summary write for key %q: %w", rec.Key, err)
-		}
-
-		// Add key to bloom filter.
-		bloom.Add(rec.Key)
-	}
-
-	// --- 3. Close writers (flushes remaining buffers) ---
-	if err := dataWriter.Close(); err != nil {
-		return fmt.Errorf("data writer close: %w", err)
-	}
-	if err := indexWriter.Close(); err != nil {
-		return fmt.Errorf("index writer close: %w", err)
-	}
-	if err := summaryWriter.Close(); err != nil {
-		return fmt.Errorf("summary writer close: %w", err)
-	}
-
-	// --- 4. Build and persist Merkle tree (over data blocks) ---
-	merkle, err := BuildMerkleFromDataViaBlockManager(dataPath, fc.BlockMgr)
-	if err != nil {
-		return fmt.Errorf("merkle build: %w", err)
-	}
-	if err := merkle.WriteToViaBlockManager(merklePath, fc.BlockMgr); err != nil {
-		return fmt.Errorf("merkle write: %w", err)
-	}
-
-	// --- 5. Persist bloom filter ---
-	if err := bloom.WriteToFileViaBlockManager(filterPath, fc.BlockMgr); err != nil {
-		return fmt.Errorf("bloom write: %w", err)
-	}
-
-	// --- 6. Write TOC ---
-	return writeTOC(basePath, []string{dataPath, indexPath, summaryPath, filterPath, merklePath})
-}
-
-// flushSingleFile writes all SSTable components into section files that share
-// the same path prefix. Each section is a separately managed file addressed
-// independently by the Block Manager.
+// Writer streams sorted records into a new SSTable.
 //
-// Section naming: <base>.sst.<section>  (must match lsm/handle.go)
-//   e.g. basePath.sst.data, basePath.sst.index, ...
-func flushSingleFile(fc FlushConfig, basePath string) error {
-	prefix := basePath + ".sst"
+// Data chunks are written to disk as soon as they are full; the index, summary,
+// bloom filter and Merkle leaves are accumulated in memory and written after
+// the data section, followed by the header.
+type Writer struct {
+	bm    *block.FileBlockManager
+	base  string
+	opts  Options
+	codec codec
 
-	dataSection    := prefix + ".data"
-	indexSection   := prefix + ".index"
-	summarySection := prefix + ".summary"
-	filterSection  := prefix + ".filter"
-	merkleSection  := prefix + ".merkle"
+	data      *streamWriter
+	dataStart uint64
 
-	dataWriter, err := NewDataWriter(dataSection, fc.Config.SSTable.BlockSizeKB, fc.BlockMgr)
-	if err != nil {
-		return fmt.Errorf("data writer: %w", err)
-	}
+	chunk      bytes.Buffer // uncompressed records of the current chunk
+	chunkCount int
+	chunkStart uint64 // stream offset where the current chunk will be written
+	chunkPrev  string // previous key inside the chunk (delta encoding)
 
-	indexWriter, err := NewIndexWriter(indexSection, fc.BlockMgr)
-	if err != nil {
-		return fmt.Errorf("index writer: %w", err)
-	}
-
-	summaryWriter, err := NewSummaryWriter(summarySection, fc.Config.SSTable.SummaryStep, fc.BlockMgr)
-	if err != nil {
-		return fmt.Errorf("summary writer: %w", err)
-	}
-
-	bloom := NewBloomFilterOptimal(len(fc.Records), 0.01)
-
-	for _, rec := range fc.Records {
-		indexOffset := indexWriter.CurrentByteOffset()
-
-		dataOffset, err := dataWriter.Write(rec)
-		if err != nil {
-			return fmt.Errorf("data write for key %q: %w", rec.Key, err)
-		}
-		if err := indexWriter.Write(rec.Key, dataOffset); err != nil {
-			return fmt.Errorf("index write for key %q: %w", rec.Key, err)
-		}
-		if err := summaryWriter.MaybeWrite(rec.Key, indexOffset); err != nil {
-			return fmt.Errorf("summary write for key %q: %w", rec.Key, err)
-		}
-		bloom.Add(rec.Key)
-	}
-
-	if err := dataWriter.Close(); err != nil {
-		return fmt.Errorf("data writer close: %w", err)
-	}
-	if err := indexWriter.Close(); err != nil {
-		return fmt.Errorf("index writer close: %w", err)
-	}
-	if err := summaryWriter.Close(); err != nil {
-		return fmt.Errorf("summary writer close: %w", err)
-	}
-
-	merkle, err := BuildMerkleFromDataViaBlockManager(dataSection, fc.BlockMgr)
-	if err != nil {
-		return fmt.Errorf("merkle build: %w", err)
-	}
-	if err := merkle.WriteToViaBlockManager(merkleSection, fc.BlockMgr); err != nil {
-		return fmt.Errorf("merkle write: %w", err)
-	}
-
-	if err := bloom.WriteToFileViaBlockManager(filterSection, fc.BlockMgr); err != nil {
-		return fmt.Errorf("bloom write: %w", err)
-	}
-
-	return writeTOC(basePath, []string{dataSection, indexSection, summarySection, filterSection, merkleSection})
+	index     bytes.Buffer
+	summary   bytes.Buffer
+	bloomKeys []string
+	leaves    [][]byte
+	count     uint64
+	lastKey   string
+	minKey    string
+	finished  bool
 }
 
-// writeTOC writes a plain-text table-of-contents file listing the paths of all
-// SSTable component files. This makes it easy to discover all files belonging to
-// an SSTable without scanning the directory.
-func writeTOC(basePath string, paths []string) error {
-	tocPath := basePath + ".toc.txt"
-	content := strings.Join(paths, "\n") + "\n"
-	return os.WriteFile(tocPath, []byte(content), 0644)
-}
-
-// WriteTOC is the public method for writing the TOC from a handle.
-func (handle *SSTableHandle) WriteTOC() error {
-	var paths []string
-	if handle.SingleFile {
-		prefix := handle.BasePath + ".sst"
-		paths = []string{
-			prefix + ".data",
-			prefix + ".index",
-			prefix + ".summary",
-			prefix + ".filter",
-			prefix + ".merkle",
-		}
+// NewWriter starts a table rooted at basePath (no extension).
+func NewWriter(bm *block.FileBlockManager, basePath string, opts Options) (*Writer, error) {
+	if bm == nil {
+		return nil, types.New(types.ErrSSTable, "sstable.NewWriter", errors.New("block manager cannot be nil"))
+	}
+	if opts.ChunkSize <= 0 {
+		opts.ChunkSize = int(bm.BlockSize()) - 16
+	}
+	if opts.SummaryStep <= 0 {
+		opts.SummaryStep = 1
+	}
+	w := &Writer{
+		bm:    bm,
+		base:  basePath,
+		opts:  opts,
+		codec: codec{varint: opts.VarintEncoding, delta: opts.DeltaEncoding},
+	}
+	if opts.SingleFile {
+		w.dataStart = 1 // block 0 is reserved for the header
+		w.data = newStreamWriter(bm, basePath+SingleFileSuffix, 1)
 	} else {
-		paths = []string{
-			handle.BasePath + ".data",
-			handle.BasePath + ".index",
-			handle.BasePath + ".summary",
-			handle.BasePath + ".filter",
-			handle.BasePath + ".merkle",
+		w.data = newStreamWriter(bm, basePath+"."+sectionNames[secData], 0)
+	}
+	w.data.onBlock = func(b []byte) { w.leaves = append(w.leaves, merkleHash(b)) }
+	return w, nil
+}
+
+// Count returns the number of records added so far.
+func (w *Writer) Count() uint64 { return w.count }
+
+// ApproxSize returns the approximate number of data bytes written so far.
+func (w *Writer) ApproxSize() uint64 { return w.data.Offset() + uint64(w.chunk.Len()) }
+
+// Add appends a record. Keys must be strictly increasing.
+func (w *Writer) Add(rec types.Record) error {
+	if w.finished {
+		return types.New(types.ErrSSTable, "sstable.Writer.Add", errors.New("writer already finished"))
+	}
+	if rec.Key == "" {
+		return types.New(types.ErrSSTable, "sstable.Writer.Add", errors.New("empty key"))
+	}
+	if w.count > 0 && rec.Key <= w.lastKey {
+		return types.New(types.ErrSSTable, "sstable.Writer.Add",
+			fmt.Errorf("keys out of order: %q after %q", rec.Key, w.lastKey))
+	}
+
+	estimate := len(rec.Key) + len(rec.Value) + 40
+	if w.chunkCount > 0 && w.chunk.Len()+estimate > w.opts.ChunkSize {
+		if err := w.flushChunk(); err != nil {
+			return err
 		}
 	}
-	return writeTOC(handle.BasePath, paths)
+	if w.chunkCount == 0 {
+		w.chunkStart = w.data.Offset()
+		w.chunkPrev = ""
+	}
+
+	w.codec.encodeRecord(&w.chunk, w.chunkPrev, rec)
+	w.chunkPrev = rec.Key
+	w.chunkCount++
+
+	// Summary samples every step-th index entry (and records where it starts).
+	if w.count%uint64(w.opts.SummaryStep) == 0 {
+		w.codec.putBytes(&w.summary, []byte(rec.Key))
+		w.codec.putUint(&w.summary, uint64(w.index.Len()))
+	}
+	w.codec.putBytes(&w.index, []byte(rec.Key))
+	w.codec.putUint(&w.index, w.chunkStart)
+
+	w.bloomKeys = append(w.bloomKeys, rec.Key)
+	if w.count == 0 {
+		w.minKey = rec.Key
+	}
+	w.lastKey = rec.Key
+	w.count++
+	return nil
+}
+
+func (w *Writer) flushChunk() error {
+	if w.chunkCount == 0 {
+		return nil
+	}
+	var payload bytes.Buffer
+	w.codec.putUint(&payload, uint64(w.chunkCount))
+	payload.Write(w.chunk.Bytes())
+
+	body := payload.Bytes()
+	var flags byte
+	if w.opts.CompressionEnabled {
+		compressed, err := encoding.Compress(body)
+		if err != nil {
+			return types.New(types.ErrSSTable, "sstable.Writer.flushChunk", err)
+		}
+		body = compressed
+		flags |= chunkFlagCompressed
+	}
+
+	var frame bytes.Buffer
+	_ = encoding.EncodeUvarint(&frame, uint64(len(body)))
+	frame.WriteByte(flags)
+	frame.Write(body)
+
+	if _, err := w.data.Write(frame.Bytes()); err != nil {
+		return err
+	}
+	// The next chunk starts on a fresh block.
+	if err := w.data.Align(); err != nil {
+		return err
+	}
+
+	w.chunk.Reset()
+	w.chunkCount = 0
+	return nil
+}
+
+// Finish writes the remaining sections and the header and returns the opened table.
+func (w *Writer) Finish() (*Table, error) {
+	op := "sstable.Writer.Finish"
+	if w.finished {
+		return nil, types.New(types.ErrSSTable, op, errors.New("writer already finished"))
+	}
+	if w.count == 0 {
+		return nil, types.New(types.ErrSSTable, op, errors.New("cannot write an empty SSTable"))
+	}
+	if err := w.flushChunk(); err != nil {
+		return nil, err
+	}
+	dataLen := w.data.Offset()
+	if err := w.data.Close(); err != nil {
+		return nil, err
+	}
+	w.finished = true
+
+	var hdr header
+	hdr.blockSize = uint32(w.bm.BlockSize())
+	hdr.recordCount = w.count
+	if w.opts.CompressionEnabled {
+		hdr.flags |= flagCompression
+	}
+	if w.opts.DeltaEncoding {
+		hdr.flags |= flagDelta
+	}
+	if w.opts.VarintEncoding {
+		hdr.flags |= flagVarint
+	}
+	if w.opts.SingleFile {
+		hdr.flags |= flagSingleFile
+	}
+	hdr.sections[secData] = sectionInfo{start: w.dataStart, length: dataLen}
+
+	// Summary section: min/max keys followed by the sampled entries.
+	var summary bytes.Buffer
+	w.codec.putBytes(&summary, []byte(w.minKey))
+	w.codec.putBytes(&summary, []byte(w.lastKey))
+	summary.Write(w.summary.Bytes())
+
+	expected := w.opts.ExpectedRecords
+	if expected < int(w.count) {
+		expected = int(w.count)
+	}
+	bloom := NewBloomFilterOptimal(expected, 0.01)
+	for _, k := range w.bloomKeys {
+		bloom.Add(k)
+	}
+	merkle := NewMerkleTree(w.leaves)
+
+	contents := [numSections][]byte{
+		secIndex:   w.index.Bytes(),
+		secSummary: summary.Bytes(),
+		secFilter:  bloom.Serialize(),
+		secMerkle:  merkle.Serialize(),
+	}
+
+	nextBlock := w.dataStart + w.data.BlocksUsed()
+	for id := secIndex; id < numSections; id++ {
+		path := w.base + "." + sectionNames[id]
+		start := uint64(0)
+		if w.opts.SingleFile {
+			path = w.base + SingleFileSuffix
+			start = nextBlock
+		}
+		sw := newStreamWriter(w.bm, path, start)
+		if _, err := sw.Write(contents[id]); err != nil {
+			return nil, err
+		}
+		if err := sw.Close(); err != nil {
+			return nil, err
+		}
+		hdr.sections[id] = sectionInfo{start: start, length: uint64(len(contents[id]))}
+		nextBlock = start + sw.BlocksUsed()
+	}
+
+	t := &Table{bm: w.bm, base: w.base, single: w.opts.SingleFile}
+	// Make every section durable before the header marks the table complete.
+	for _, p := range t.sectionFiles() {
+		if err := w.bm.Sync(p); err != nil {
+			return nil, err
+		}
+	}
+	if err := w.bm.WriteBlock(t.headerPath(), 0, hdr.encode()); err != nil {
+		return nil, err
+	}
+	if err := w.bm.Sync(t.headerPath()); err != nil {
+		return nil, err
+	}
+
+	return OpenTable(w.bm, w.base)
+}
+
+// Abort deletes whatever the writer has written so far.
+func (w *Writer) Abort() {
+	w.finished = true
+	_ = DeleteTableFiles(w.bm, w.base)
 }

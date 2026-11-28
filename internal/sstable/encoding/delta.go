@@ -5,7 +5,10 @@ along with the length of the common prefix, to save space on disk.
 */
 package encoding
 
-import "io"
+import (
+	"errors"
+	"io"
+)
 
 func commonPrefix(a, b string) int {
 	n := len(a)
@@ -48,6 +51,9 @@ func DecodeDelta(r io.Reader, prev string) (string, error) {
 	_, err = io.ReadFull(r, suffix)
 	if err != nil {
 		return "", err
+	}
+	if prefixLen > uint64(len(prev)) {
+		return "", errors.New("delta prefix longer than previous key")
 	}
 	return prev[:prefixLen] + string(suffix), nil
 }
