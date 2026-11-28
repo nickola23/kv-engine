@@ -1,36 +1,145 @@
 package lsm
 
-// compaction.go implements both compaction strategies required by the spec:
-//
-//   Size-tiered (base requirement, section 1.4):
-//     When level Ci accumulates MaxTablesPerLevel SSTables, ALL of them are
-//     merged into one new SSTable placed on Ci+1. Compaction on Ci can chain
-//     into Ci+1 (cascade). Advantage: low write amplification. Disadvantage:
-//     higher read and space amplification (slides p.10).
-//
-//   Leveled (DZ1 requirement, section 1.4[DZ1]):
-//     Each level Ci has a size budget of BaseLevelSizeMB * multiplier^i bytes.
-//     When Ci exceeds its budget, ONE SSTable is selected and merged only with
-//     the overlapping SSTables on Ci+1, keeping non-overlapping key ranges per
-//     level. L0 uses a fixed count threshold (4). Advantage: low read and space
-//     amplification. Disadvantage: high write amplification (slides p.11).
-//
-// The Compactor interface matches the one in the project's interfaces.go:
-//   type Compactor interface {
-//       ShouldCompact(level *Level) bool
-//       Compact(tree *Tree, level int) error
-//   }
-
 import (
+	"KVengine-NASP/internal/scan"
+	"KVengine-NASP/internal/sstable"
 	"KVengine-NASP/pkg/types"
 	"fmt"
+	"sort"
+	"time"
 )
 
-// Compactor is the strategy interface. It matches the declaration in
-// the project's interfaces.go (which uses *Level and *Tree from this package).
+// Compactor is the strategy interface.
 type Compactor interface {
-	ShouldCompact(level *Level) bool
-	Compact(tree *Tree, level int) error
+	ShouldCompact(t *Tree, level int) bool
+	Compact(t *Tree, level int) error
+}
+
+// compactInto merges inputs into new tables on targetLevel.
+//
+//   - Only the newest version of every key survives (inputs are ordered by
+//     precedence: shallower level first, then newer seq first).
+//   - A tombstone or an expired record is dropped only when no table outside
+//     the compaction could still hold an older version of the key; otherwise it
+//     is kept (an expired record becomes a tombstone) so the old value cannot
+//     reappear.
+//   - New tables are fully written before the inputs are removed, so a crash
+//     never loses data.
+//
+// splitBytes > 0 starts a new output table once the current one reaches that size.
+func (t *Tree) compactInto(inputs []*Handle, targetLevel int, splitBytes uint64) error {
+	if len(inputs) == 0 {
+		return nil
+	}
+	inputs = append([]*Handle(nil), inputs...)
+	sort.Slice(inputs, func(i, j int) bool {
+		if inputs[i].level != inputs[j].level {
+			return inputs[i].level < inputs[j].level
+		}
+		return inputs[i].seq > inputs[j].seq
+	})
+
+	isInput := make(map[*Handle]bool, len(inputs))
+	minLevel := inputs[0].level
+	expected := 0
+	for _, h := range inputs {
+		isInput[h] = true
+		expected += int(h.table.RecordCount())
+	}
+	// Tables that may hold older versions of keys in this compaction.
+	var older []*Handle
+	for li := minLevel; li < len(t.levels); li++ {
+		for _, h := range t.levels[li] {
+			if !isInput[h] {
+				older = append(older, h)
+			}
+		}
+	}
+	canDrop := func(key string) bool {
+		for _, h := range older {
+			if h.mayContain(key) {
+				return false
+			}
+		}
+		return true
+	}
+
+	sources := make([]scan.Source, len(inputs))
+	for i, h := range inputs {
+		sources[i] = tableSource{it: h.table.NewIterator("")}
+	}
+	merged := scan.NewMergeIterator(sources)
+	defer merged.Close()
+
+	var outputs []*Handle
+	cleanup := func() {
+		for _, h := range outputs {
+			_ = h.table.Delete()
+		}
+	}
+
+	var (
+		writer *sstable.Writer
+		wPath  string
+		wSeq   uint64
+	)
+
+	now := time.Now().UnixNano()
+	for {
+		rec, ok, err := merged.Next()
+		if err != nil {
+			if writer != nil {
+				writer.Abort()
+			}
+			cleanup()
+			return err
+		}
+		if !ok {
+			break
+		}
+		if rec.Tombstone || scan.IsExpired(rec, now) {
+			if canDrop(rec.Key) {
+				continue
+			}
+			rec = types.Record{Key: rec.Key, Tombstone: true, Timestamp: rec.Timestamp}
+		}
+		if writer == nil {
+			nw, p, s, err := t.newWriter(targetLevel, expected)
+			if err != nil {
+				cleanup()
+				return err
+			}
+			writer, wPath, wSeq = nw, p, s
+		}
+		if err := writer.Add(rec); err != nil {
+			writer.Abort()
+			cleanup()
+			return err
+		}
+		if splitBytes > 0 && writer.ApproxSize() >= splitBytes {
+			h, err := t.finishWriter(writer, wPath, targetLevel, wSeq)
+			if err != nil {
+				cleanup()
+				return err
+			}
+			outputs = append(outputs, h)
+			writer = nil
+		}
+	}
+	if writer != nil {
+		h, err := t.finishWriter(writer, wPath, targetLevel, wSeq)
+		if err != nil {
+			cleanup()
+			return err
+		}
+		outputs = append(outputs, h)
+	}
+
+	// Publish the outputs, then retire the inputs.
+	t.levels[targetLevel] = append(t.levels[targetLevel], outputs...)
+	t.sortLevel(targetLevel)
+	t.removeTables(inputs)
+	return nil
 }
 
 // ─── Size-Tiered ─────────────────────────────────────────────────────────────
@@ -42,181 +151,131 @@ type SizeTieredCompactor struct {
 
 // NewSizeTieredCompactor returns a size-tiered compactor.
 func NewSizeTieredCompactor(maxTablesPerLevel int) *SizeTieredCompactor {
+	if maxTablesPerLevel < 2 {
+		maxTablesPerLevel = 2
+	}
 	return &SizeTieredCompactor{maxTablesPerLevel: maxTablesPerLevel}
 }
 
-// ShouldCompact returns true when the level holds at least maxTablesPerLevel SSTables.
-func (c *SizeTieredCompactor) ShouldCompact(l *Level) bool {
-	return l.Count() >= c.maxTablesPerLevel
+// ShouldCompact returns true when the level holds at least maxTablesPerLevel tables.
+func (c *SizeTieredCompactor) ShouldCompact(t *Tree, li int) bool {
+	return len(t.levels[li]) >= c.maxTablesPerLevel
 }
 
-// Compact merges all SSTables on level li into one on level li+1, then
-// cascades if the next level also needs compaction.
+// Compact merges all tables of level li into one table on level li+1
+// (the last level is merged in place).
 func (c *SizeTieredCompactor) Compact(t *Tree, li int) error {
-	if li >= len(t.levels)-1 {
-		return nil // already at the last level
+	target := li + 1
+	if li == t.lastLevel() {
+		target = li
 	}
-
-	cur := t.levels[li]
-	next := t.levels[li+1]
-	isDeepest := li+1 == len(t.levels)-1
-
-	tables := cur.tables
-	if len(tables) == 0 {
-		return nil
-	}
-
-	// Merge all tables on this level into a sorted, de-duplicated slice.
-	merged, err := mergeTables(t.bm, t.blockSize, tables, isDeepest, t.ps)
-	if err != nil {
+	if err := t.compactInto(t.levels[li], target, 0); err != nil {
 		return types.New(types.ErrCompaction, "SizeTieredCompactor.Compact",
-			fmt.Errorf("merge level %d: %w", li, err))
-	}
-
-	// Remove old tables from disk and from the level.
-	for _, h := range tables {
-		removeSSTable(h)
-	}
-	cur.removeAt(allIndices(len(tables)))
-
-	if len(merged) == 0 {
-		return nil // all records were tombstones or expired
-	}
-
-	// Write the merged SSTable onto the next level.
-	path := t.nextPath(li + 1)
-	handle, err := writeSSTable(t.bm, merged, li+1, path, t.cfg)
-	if err != nil {
-		return types.New(types.ErrCompaction, "SizeTieredCompactor.Compact",
-			fmt.Errorf("write merged SSTable at level %d: %w", li+1, err))
-	}
-	next.add(handle)
-
-	// Cascade: check if next level now also needs compaction.
-	if c.ShouldCompact(next) {
-		if err := c.Compact(t, li+1); err != nil {
-			// Log but do not fail the primary compaction.
-			// fmt.Printf("[lsm] size-tiered cascade warning at level %d: %v\n", li+1, err)
-		}
+			fmt.Errorf("level %d -> %d: %w", li, target, err))
 	}
 	return nil
 }
 
 // ─── Leveled ──────────────────────────────────────────────────────────────────
 
-// levelSizeMultiplier is the fixed L0 count threshold used by leveled compaction.
+// l0CountThreshold is the number of (possibly overlapping) level-0 tables that
+// triggers a level-0 compaction under the leveled strategy.
 const l0CountThreshold = 4
 
 // LeveledCompactor implements leveled compaction.
 type LeveledCompactor struct {
-	baseSizeMB  int
-	multiplier  int
+	baseSizeMB int
+	multiplier int
 }
 
 // NewLeveledCompactor returns a leveled compactor.
 func NewLeveledCompactor(baseSizeMB, multiplier int) *LeveledCompactor {
+	if baseSizeMB < 1 {
+		baseSizeMB = 1
+	}
+	if multiplier < 2 {
+		multiplier = 2
+	}
 	return &LeveledCompactor{baseSizeMB: baseSizeMB, multiplier: multiplier}
 }
 
-// maxBytes returns the size budget for level li.
+// maxBytes returns the size budget of level li (li >= 1).
 func (c *LeveledCompactor) maxBytes(li int) int64 {
 	size := int64(c.baseSizeMB) * 1024 * 1024
-	for i := 0; i < li; i++ {
+	for i := 1; i < li; i++ {
 		size *= int64(c.multiplier)
 	}
 	return size
 }
 
-// ShouldCompact returns true when the level exceeds its size budget.
-// L0 uses a count threshold because its files may have overlapping key ranges.
-func (c *LeveledCompactor) ShouldCompact(l *Level) bool {
-	if l.Index == 0 {
-		return l.Count() >= l0CountThreshold
+// targetTableBytes is the size at which compaction output is split.
+func (c *LeveledCompactor) targetTableBytes() uint64 {
+	size := uint64(c.baseSizeMB) * 1024 * 1024 / 10
+	if size < 64*1024 {
+		size = 64 * 1024
 	}
-	return l.TotalBytes() > c.maxBytes(l.Index)
+	return size
 }
 
-// Compact selects one SSTable from level li, finds all overlapping SSTables
-// in level li+1, merges them together, and writes the result into li+1.
-// For L0, all tables are selected (they may have overlapping key ranges).
-func (c *LeveledCompactor) Compact(t *Tree, li int) error {
-	if li >= len(t.levels)-1 {
-		return nil
+func levelBytes(level []*Handle) int64 {
+	var total int64
+	for _, h := range level {
+		total += h.sizeB
 	}
+	return total
+}
 
-	cur := t.levels[li]
-	next := t.levels[li+1]
-	isDeepest := li+1 == len(t.levels)-1
-
-	curTables := cur.tables
-	if len(curTables) == 0 {
-		return nil
+// ShouldCompact: level 0 by table count, deeper levels by byte budget.
+func (c *LeveledCompactor) ShouldCompact(t *Tree, li int) bool {
+	if li == t.lastLevel() {
+		return false
 	}
-
-	// For L0: compact all (they may overlap).
-	// For Lk (k>0): pick the one with the smallest minKey.
-	var selected []*Handle
-	var selectedIdx []int
-
 	if li == 0 {
-		selected = curTables
-		selectedIdx = allIndices(len(curTables))
+		return len(t.levels[0]) >= l0CountThreshold
+	}
+	return levelBytes(t.levels[li]) > c.maxBytes(li)
+}
+
+// Compact merges the selected table(s) of level li with the overlapping tables
+// of level li+1. Level 0 tables may overlap each other, so all are selected.
+func (c *LeveledCompactor) Compact(t *Tree, li int) error {
+	if li >= t.lastLevel() || len(t.levels[li]) == 0 {
+		return nil
+	}
+
+	var selected []*Handle
+	if li == 0 {
+		selected = append(selected, t.levels[0]...)
 	} else {
-		best := 0
-		for i := 1; i < len(curTables); i++ {
-			if curTables[i].minKey < curTables[best].minKey {
-				best = i
+		best := t.levels[li][0]
+		for _, h := range t.levels[li][1:] {
+			if h.minKey < best.minKey {
+				best = h
 			}
 		}
-		selected = []*Handle{curTables[best]}
-		selectedIdx = []int{best}
+		selected = []*Handle{best}
 	}
 
-	rangeMin, rangeMax := keyRange(selected)
-
-	// Find all tables in next level whose key range overlaps [rangeMin, rangeMax].
-	nextTables := next.tables
-	var overlap []*Handle
-	var overlapIdx []int
-	for i, h := range nextTables {
-		if h.maxKey < rangeMin || h.minKey > rangeMax {
-			continue
+	rangeMin, rangeMax := selected[0].minKey, selected[0].maxKey
+	for _, h := range selected[1:] {
+		if h.minKey < rangeMin {
+			rangeMin = h.minKey
 		}
-		overlap = append(overlap, h)
-		overlapIdx = append(overlapIdx, i)
-	}
-
-	inputs := append(selected, overlap...)
-	merged, err := mergeTables(t.bm, t.blockSize, inputs, isDeepest, t.ps)
-	if err != nil {
-		return types.New(types.ErrCompaction, "LeveledCompactor.Compact",
-			fmt.Errorf("merge level %d: %w", li, err))
-	}
-
-	// Remove old tables from disk and from their levels.
-	for _, h := range inputs {
-		removeSSTable(h)
-	}
-	cur.removeAt(selectedIdx)
-	next.removeAt(overlapIdx)
-
-	if len(merged) == 0 {
-		return nil
-	}
-
-	path := t.nextPath(li + 1)
-	handle, err := writeSSTable(t.bm, merged, li+1, path, t.cfg)
-	if err != nil {
-		return types.New(types.ErrCompaction, "LeveledCompactor.Compact",
-			fmt.Errorf("write merged SSTable at level %d: %w", li+1, err))
-	}
-	next.add(handle)
-
-	// Cascade.
-	if c.ShouldCompact(next) {
-		if err := c.Compact(t, li+1); err != nil {
-			// fmt.Printf("[lsm] leveled cascade warning at level %d: %v\n", li+1, err)
+		if h.maxKey > rangeMax {
+			rangeMax = h.maxKey
 		}
+	}
+
+	inputs := selected
+	for _, h := range t.levels[li+1] {
+		if h.overlaps(rangeMin, rangeMax) {
+			inputs = append(inputs, h)
+		}
+	}
+
+	if err := t.compactInto(inputs, li+1, c.targetTableBytes()); err != nil {
+		return types.New(types.ErrCompaction, "LeveledCompactor.Compact",
+			fmt.Errorf("level %d -> %d: %w", li, li+1, err))
 	}
 	return nil
 }
