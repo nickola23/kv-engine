@@ -2,51 +2,32 @@ package memtable
 
 import (
 	"KVengine-NASP/pkg/types"
-	"fmt"
 	"sort"
-	"time"
 )
 
 type HashMapMemTable struct {
-	data        map[string]types.Record
-	size        int
-	maxCapacity int
+	data map[string]types.Record
+	capacity
 }
 
-func NewHashMapMemTable(maxCapacity int) *HashMapMemTable {
+func NewHashMapMemTable(maxEntries, maxSizeKB int) *HashMapMemTable {
 	return &HashMapMemTable{
-		data:        make(map[string]types.Record),
-		size:        0,
-		maxCapacity: maxCapacity,
+		data:     make(map[string]types.Record),
+		capacity: newCapacity(maxEntries, maxSizeKB),
 	}
 }
 
 func (m *HashMapMemTable) Put(key string, value []byte, tombstone bool, ttl int64) error {
-	// Check if key already exists (update case)
-	if _, exists := m.data[key]; exists {
-		m.data[key] = types.Record{
-			Key:       key,
-			Value:     value,
-			Tombstone: tombstone,
-			Timestamp: time.Now().UnixNano(),
-			TTL:       ttl,
-		}
-		return nil
-	}
+	return m.PutRecord(newRecord(key, value, tombstone, ttl))
+}
 
-	// Check capacity before adding new entry
-	if m.size >= m.maxCapacity {
-		return types.New(types.ErrMemtable, "memtable.put", fmt.Errorf("memtable is full (capacity: %d)", m.maxCapacity))
+func (m *HashMapMemTable) PutRecord(rec types.Record) error {
+	if old, exists := m.data[rec.Key]; exists {
+		m.replaced(old, rec)
+	} else {
+		m.inserted(rec)
 	}
-
-	m.data[key] = types.Record{
-		Key:       key,
-		Value:     value,
-		Tombstone: tombstone,
-		Timestamp: time.Now().UnixNano(),
-		TTL:       ttl,
-	}
-	m.size++
+	m.data[rec.Key] = rec
 	return nil
 }
 
@@ -55,32 +36,20 @@ func (m *HashMapMemTable) Get(key string) (types.Record, bool) {
 	return rec, ok
 }
 
-func (m *HashMapMemTable) Size() int {
-	return m.size
-}
+func (m *HashMapMemTable) Size() int    { return m.entries }
+func (m *HashMapMemTable) IsFull() bool { return m.isFull() }
 
-func (m *HashMapMemTable) IsFull() bool {
-	return m.size >= m.maxCapacity
-}
-
-// Flush vraća sve zapise sortirane po ključu, ali NE briše podatke iz tabele.
-// Podaci ostaju dostupni za čitanje sve dok se ne pozove Clear().
+// Flush returns all records sorted by key without removing them.
 func (m *HashMapMemTable) Flush() ([]types.Record, error) {
-	var records []types.Record
-
+	records := make([]types.Record, 0, len(m.data))
 	for _, rec := range m.data {
 		records = append(records, rec)
 	}
-
-	// Sort by key for SSTable ordering
-	sort.Slice(records, func(i, j int) bool {
-		return records[i].Key < records[j].Key
-	})
-
+	sort.Slice(records, func(i, j int) bool { return records[i].Key < records[j].Key })
 	return records, nil
 }
 
 func (m *HashMapMemTable) Clear() {
 	m.data = make(map[string]types.Record)
-	m.size = 0
+	m.reset()
 }

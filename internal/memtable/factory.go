@@ -1,14 +1,19 @@
 package memtable
 
-import "KVengine-NASP/internal/config"
+import (
+	"KVengine-NASP/internal/config"
+	"time"
+)
+
+func nowNano() int64 { return time.Now().UnixNano() }
 
 func New(cfg config.MemtableConfig) MemTable {
 	switch cfg.Implementation {
 	case "skiplist":
-		return NewSkipListMemTable(cfg.MaxEntries)
+		return NewSkipListMemTable(cfg.MaxEntries, cfg.MaxSizeKB)
 	case "btree":
-		return NewBTreeMemTable(cfg.MaxEntries)
+		return NewBTreeMemTable(cfg.MaxEntries, cfg.MaxSizeKB)
 	default:
-		return NewHashMapMemTable(cfg.MaxEntries)
+		return NewHashMapMemTable(cfg.MaxEntries, cfg.MaxSizeKB)
 	}
 }

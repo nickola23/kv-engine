@@ -2,9 +2,7 @@ package memtable
 
 import (
 	"KVengine-NASP/pkg/types"
-	"fmt"
 	"math/rand"
-	"time"
 )
 
 const (
@@ -18,26 +16,16 @@ type skipNode struct {
 }
 
 type SkipListMemTable struct {
-	head        *skipNode
-	level       int
-	size        int
-	maxCapacity int
+	head  *skipNode
+	level int
+	capacity
 }
 
-func init() {
-	rand.Seed(time.Now().UnixNano())
-}
-
-func NewSkipListMemTable(maxCapacity int) *SkipListMemTable {
-	head := &skipNode{
-		next: make([]*skipNode, maxLevel),
-	}
-
+func NewSkipListMemTable(maxEntries, maxSizeKB int) *SkipListMemTable {
 	return &SkipListMemTable{
-		head:        head,
-		level:       1,
-		size:        0,
-		maxCapacity: maxCapacity,
+		head:     &skipNode{next: make([]*skipNode, maxLevel)},
+		level:    1,
+		capacity: newCapacity(maxEntries, maxSizeKB),
 	}
 }
 
@@ -51,49 +39,37 @@ func randomLevel() int {
 
 func (s *SkipListMemTable) Get(key string) (types.Record, bool) {
 	current := s.head
-
 	for i := s.level - 1; i >= 0; i-- {
 		for current.next[i] != nil && current.next[i].record.Key < key {
 			current = current.next[i]
 		}
 	}
-
 	current = current.next[0]
 	if current != nil && current.record.Key == key {
 		return current.record, true
 	}
-
 	return types.Record{}, false
 }
 
 func (s *SkipListMemTable) Put(key string, value []byte, tombstone bool, ttl int64) error {
+	return s.PutRecord(newRecord(key, value, tombstone, ttl))
+}
+
+func (s *SkipListMemTable) PutRecord(rec types.Record) error {
 	update := make([]*skipNode, maxLevel)
 	current := s.head
-
 	for i := s.level - 1; i >= 0; i-- {
-		for current.next[i] != nil && current.next[i].record.Key < key {
+		for current.next[i] != nil && current.next[i].record.Key < rec.Key {
 			current = current.next[i]
 		}
 		update[i] = current
 	}
 
 	current = current.next[0]
-
-	// If key exists, update it
-	if current != nil && current.record.Key == key {
-		current.record = types.Record{
-			Key:       key,
-			Value:     value,
-			Tombstone: tombstone,
-			Timestamp: time.Now().UnixNano(),
-			TTL:       ttl,
-		}
+	if current != nil && current.record.Key == rec.Key {
+		s.replaced(current.record, rec)
+		current.record = rec
 		return nil
-	}
-
-	// Check if we're at capacity before adding new entry
-	if s.size >= s.maxCapacity {
-		return fmt.Errorf("memtable is full (capacity: %d)", s.maxCapacity)
 	}
 
 	lvl := randomLevel()
@@ -104,55 +80,29 @@ func (s *SkipListMemTable) Put(key string, value []byte, tombstone bool, ttl int
 		s.level = lvl
 	}
 
-	newNode := &skipNode{
-		record: types.Record{
-			Key:       key,
-			Value:     value,
-			Tombstone: tombstone,
-			Timestamp: time.Now().UnixNano(),
-			TTL:       ttl,
-		},
-		next: make([]*skipNode, lvl),
-	}
-
+	node := &skipNode{record: rec, next: make([]*skipNode, lvl)}
 	for i := 0; i < lvl; i++ {
-		newNode.next[i] = update[i].next[i]
-		update[i].next[i] = newNode
+		node.next[i] = update[i].next[i]
+		update[i].next[i] = node
 	}
-
-	s.size++
+	s.inserted(rec)
 	return nil
 }
 
-func (s *SkipListMemTable) Size() int {
-	return s.size
-}
+func (s *SkipListMemTable) Size() int    { return s.entries }
+func (s *SkipListMemTable) IsFull() bool { return s.isFull() }
 
-func (s *SkipListMemTable) IsFull() bool {
-	return s.size >= s.maxCapacity
-}
-
-// Flush vraća sve zapise sortirane po ključu (skip lista je već sortirana),
-// ali NE briše podatke iz tabele.
-// Podaci ostaju dostupni za čitanje sve dok se ne pozove Clear().
+// Flush returns all records (already sorted) without removing them.
 func (s *SkipListMemTable) Flush() ([]types.Record, error) {
-	var records []types.Record
-	current := s.head.next[0]
-
-	for current != nil {
+	records := make([]types.Record, 0, s.entries)
+	for current := s.head.next[0]; current != nil; current = current.next[0] {
 		records = append(records, current.record)
-		current = current.next[0]
 	}
-
 	return records, nil
 }
 
-// Clear briše sve podatke iz tabele. Poziva se nakon što su podaci
-// sigurno zapisani u SSTable.
 func (s *SkipListMemTable) Clear() {
-	s.head = &skipNode{
-		next: make([]*skipNode, maxLevel),
-	}
+	s.head = &skipNode{next: make([]*skipNode, maxLevel)}
 	s.level = 1
-	s.size = 0
+	s.reset()
 }
