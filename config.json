@@ -12,9 +12,9 @@
     "EnableCRC": true
   },
   "Memtable": {
-    "Implementation": "hashmap",
+    "Implementation": "skiplist",
     "MaxEntries": 2,
-    "TableCount": 2
+    "TableCount": 1
   },
   "SSTable": {
     "BlockSizeKB": 4,
@@ -39,7 +39,7 @@
   },
   "Cache": {
     "Enabled": true,
-    "MaxEntries": 10000
+    "MaxEntries": 2
   },
   "Block": {
     "PageSizeKB": 4,
@@ -49,9 +49,9 @@
     "MaxBlocks": 1024
   },
   "RateLimit": {
-    "Enabled": false,
+    "Enabled": true,
     "Tokens": 2,
-    "RefillIntervalMs": 100
+    "RefillIntervalMs": 60000
   },
   "Backup": {
     "Enabled": false

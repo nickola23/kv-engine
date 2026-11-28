@@ -123,8 +123,7 @@ kv-engine/
 │   ├── probabilistic/      # Bloom, CMS, HLL, SimHash
 │   └── config/             # External configuration
 ├── pkg/types/              # Record, Entry, Error model
-├── data/                   # WAL, SSTables, Backups
-└── docs/
+└── data/                   # WAL, SSTables, Backups
 ```
 
 ---
@@ -358,13 +357,28 @@ Missing configuration values are assigned default values in code.
 git clone https://github.com/nickola23/KVengine-NASP.git
 ```
 
-2. Run the application:
+2. Run the application from the repository root (the optional argument is the config file, default `config.json`):
 
 ```bash
-go run cmd/kv/main.go
+go run . [config.json]
 ```
 
-3. Interact with the engine through CLI commands.
+3. Interact with the engine through CLI commands (type `help` for the full list).
+
+4. Run the test suite:
+
+```bash
+go test ./...
+```
+
+### Configuration notes
+
+* `WAL.SegmentMaxRecords` is the fixed WAL segment size **in blocks** of `WAL.SegmentBlockSize` bytes. Records larger than a segment continue in the next segment.
+* `Memtable.MaxEntries` / `Memtable.MaxSizeKB` — a memtable is frozen when either limit is reached.
+* `SSTable.BlockSizeKB` is the target (uncompressed) size of one data chunk; chunks are aligned to `Block.BlockSizeKB` blocks and may span several blocks.
+* `SSTable.SingleFile` writes `<name>.sst` (header + all sections); otherwise `<name>.meta` plus one file per section.
+* Snapshots, checkpoints and backups are only available when `Snapshots.Enabled` / `Backup.Enabled` are `true`.
+* TTL values are given in seconds in the CLI (`put <key> <value> <ttl>`).
 
 ---
 
