@@ -3,6 +3,7 @@ package rate
 import (
 	"KVengine-NASP/pkg/types"
 	"encoding/binary"
+	"fmt"
 	"time"
 )
 
@@ -25,6 +26,21 @@ func NewTokenBucket(capacity int, refillInterval time.Duration) *TokenBucket {
 
 func (tb *TokenBucket) SetRefillInterval(i time.Duration) {
 	tb.refillInterval = i
+}
+
+// SetCapacity changes the bucket size (e.g. after the configuration changed),
+// clamping the current token count to the new capacity.
+func (tb *TokenBucket) SetCapacity(capacity int) {
+	tb.capacity = capacity
+	if tb.tokens > capacity {
+		tb.tokens = capacity
+	}
+}
+
+// Tokens returns the number of tokens currently available.
+func (tb *TokenBucket) Tokens() int {
+	tb.refill()
+	return tb.tokens
 }
 
 // Reffils token bucket to full capacity if the refill interval has elapsed.
@@ -56,7 +72,7 @@ func (tb *TokenBucket) Serialize() ([]byte, error) {
 		tb.tokens < 0 ||
 		tb.tokens > tb.capacity ||
 		tb.refillInterval <= 0 {
-		return nil, types.New(types.ErrCorruptedData, "TokenBucket.Serialize", nil)
+		return nil, types.New(types.ErrInternal, "TokenBucket.Serialize", fmt.Errorf("invalid bucket state"))
 	}
 
 	data := make([]byte, 32)
@@ -72,7 +88,7 @@ func (tb *TokenBucket) Serialize() ([]byte, error) {
 // Deserialize restores bucket state from bytes.
 func (tb *TokenBucket) Deserialize(data []byte) error {
 	if len(data) != 32 {
-		return types.New(types.ErrCorruptedData, "TokenBucket.Deserialize", nil)
+		return types.New(types.ErrCorruptedData, "TokenBucket.Deserialize", fmt.Errorf("expected 32 bytes, got %d", len(data)))
 	}
 
 	capacity := int(binary.BigEndian.Uint64(data[0:8]))
@@ -84,7 +100,7 @@ func (tb *TokenBucket) Deserialize(data []byte) error {
 		tokens < 0 ||
 		tokens > capacity ||
 		refillNs <= 0 {
-		return types.New(types.ErrCorruptedData, "TokenBucket.Deserialize", nil)
+		return types.New(types.ErrCorruptedData, "TokenBucket.Deserialize", fmt.Errorf("invalid bucket state"))
 	}
 
 	tb.capacity = capacity

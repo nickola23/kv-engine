@@ -1,19 +1,19 @@
 package probabilistic
 
 import (
+	"KVengine-NASP/pkg/types"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/bits"
-	"encoding/binary"
-	"KVengine-NASP/pkg/types"
 )
 
 // Probabilistic data structure for cardinality estimation.
 type HyperLogLog struct {
-	precision       uint8
-	numRegisters    uint32
-	registers       []uint8
-	hashSeed        uint64
+	precision    uint8
+	numRegisters uint32
+	registers    []uint8
+	hashSeed     uint64
 }
 
 // Creates a new HyperLogLog with given precision and hash seed.
@@ -55,10 +55,23 @@ func (hll *HyperLogLog) Cardinality() uint64 {
 		sum += math.Pow(2, -float64(register))
 	}
 
-	alpha := hll.alpha()
-	estimate := alpha * float64(hll.numRegisters*hll.numRegisters) / sum
+	m := float64(hll.numRegisters)
+	estimate := hll.alpha() * m * m / sum
 
-	return uint64(estimate)
+	// Small-range correction (linear counting) while empty registers remain.
+	if estimate <= 2.5*m {
+		zeros := 0
+		for _, register := range hll.registers {
+			if register == 0 {
+				zeros++
+			}
+		}
+		if zeros > 0 {
+			estimate = m * math.Log(m/float64(zeros))
+		}
+	}
+
+	return uint64(math.Round(estimate))
 }
 
 // Returns the correction factor constant based on number of registers.
@@ -110,6 +123,9 @@ func DeserializeHLL(data []byte) (*HyperLogLog, error) {
 
 	precision := data[0]
 	hashSeed := binary.LittleEndian.Uint64(data[1:9])
+	if precision < 4 || precision > 16 || len(data)-9 != 1<<precision {
+		return nil, types.New(types.ErrCorruptedData, "hll.deserialize", fmt.Errorf("invalid precision or register count"))
+	}
 
 	registers := make([]uint8, len(data)-9)
 	copy(registers, data[9:])

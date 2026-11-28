@@ -107,27 +107,17 @@ func (p *ProbabilisticStore) Create(name string, params map[string]int) ([]byte,
 }
 
 // Build ADD operation.
+// The returned value is: structType(1B) | op(1B) | payloadLen(8B) | payload,
+// where payload is the raw element (SimHash: weight(4B) | element).
 func (p *ProbabilisticStore) Add(st uint8, payload []byte) []byte {
 	structType := StructureType(st)
-	
-	// Encode the payload according to the structure type
-	var encodedPayload []byte
-	switch structType {
-	case typeBloom:
-		encodedPayload = p.bloom.AddOp(payload)
-	case typeCMS:
-		encodedPayload = p.cms.AddOp(payload)
-	case typeHLL:
-		encodedPayload = p.hll.AddOp(payload)
-	case typeSimHash:
-		encodedPayload = p.simhash.AddOp(payload, 1)
-	default:
-		// Fallback: just wrap the raw payload (shouldn't happen)
-		encodedPayload = payload
+	if structType == typeSimHash {
+		weighted := make([]byte, 4+len(payload))
+		binary.LittleEndian.PutUint32(weighted[0:4], 1)
+		copy(weighted[4:], payload)
+		payload = weighted
 	}
-	
-	// Now wrap the encoded operation
-	return wrapOp(structType, 1, encodedPayload)
+	return wrapOp(structType, 1, payload)
 }
 
 // Build DELETE operation.
@@ -135,54 +125,90 @@ func (p *ProbabilisticStore) Delete(st uint8) []byte {
 	return wrapOp(StructureType(st), 3, nil)
 }
 
-// Query from ordered records.
-// Engine must pass ALL records for structure.
-// FIXED: Now properly unwraps records before passing to individual stores
-func (p *ProbabilisticStore) Query(records []types.Record, data []byte) (uint64, error) {
-
+// innerRecords strips the structure-type byte so every record carries the
+// per-structure op format (op | payloadLen | payload) and checks that all
+// records describe the same structure type.
+func innerRecords(records []types.Record) (StructureType, []types.Record, error) {
 	if len(records) == 0 {
-		return 0, types.New(types.ErrKeyNotFound, "prob.query", nil)
+		return 0, nil, types.New(types.ErrKeyNotFound, "prob.inner", nil)
 	}
-
 	st, _, _, err := unwrapOp(records[0].Value)
+	if err != nil {
+		return 0, nil, err
+	}
+	inner := make([]types.Record, len(records))
+	for i, r := range records {
+		rst, _, _, err := unwrapOp(r.Value)
+		if err != nil {
+			return 0, nil, err
+		}
+		if rst != st {
+			return 0, nil, types.New(types.ErrCorruptedData, "prob.inner",
+				fmt.Errorf("mixed structure types in records"))
+		}
+		inner[i] = types.Record{Key: r.Key, Value: r.Value[1:], Timestamp: r.Timestamp, TTL: r.TTL}
+	}
+	return st, inner, nil
+}
+
+// Query from ordered records (oldest first). A single snapshot record is enough.
+func (p *ProbabilisticStore) Query(records []types.Record, data []byte) (uint64, error) {
+	st, inner, err := innerRecords(records)
 	if err != nil {
 		return 0, err
 	}
-
-	// Strip the structType byte from all records before passing to individual stores
-	// The wrapped format is: 		structType(1B) | op(1B) | payloadLen(8B) | payload
-	// Individual stores expect: 	op(1B) | payloadLen(8B) | payload
-	unwrappedRecords := make([]types.Record, len(records))
-	for i, r := range records {
-		if len(r.Value) < 1 {
-			return 0, types.New(types.ErrCorruptedData, "prob.query",
-				fmt.Errorf("record value too short at index %d", i))
-		}
-		unwrappedRecords[i] = types.Record{
-			Key:       r.Key,
-			Value:     r.Value[1:],
-			Timestamp: r.Timestamp,
-			Tombstone: r.Tombstone,
-			TTL:       r.TTL,
-		}
-	}
-
 	switch st {
 	case typeBloom:
-		return p.bloom.QueryFromWrapped(unwrappedRecords, data)
-
+		return p.bloom.QueryFromWrapped(inner, data)
 	case typeCMS:
-		return p.cms.QueryFromWrapped(unwrappedRecords, data)
-
+		return p.cms.QueryFromWrapped(inner, data)
 	case typeHLL:
-		return p.hll.QueryFromWrapped(unwrappedRecords, data)
-
+		return p.hll.QueryFromWrapped(inner, data)
 	case typeSimHash:
-		return p.simhash.QueryFromWrapped(unwrappedRecords, data)
+		return p.simhash.QueryFromWrapped(inner, data)
 	}
-
 	return 0, types.New(types.ErrInternal, "prob.query", fmt.Errorf("unknown structure type"))
 }
+
+// Merge is the merge operator used for updates: it applies op (an ADD built by
+// Add) to the current state (a CREATE or SNAPSHOT value) and returns the new
+// state as a single SNAPSHOT value that replaces the old record.
+func (p *ProbabilisticStore) Merge(current []byte, op []byte) ([]byte, error) {
+	records := []types.Record{{Value: current}, {Value: op}}
+	snaps, err := p.CompactionSnapshot(records)
+	if err != nil {
+		return nil, err
+	}
+	if len(snaps) != 1 {
+		return nil, types.New(types.ErrCorruptedData, "prob.merge", fmt.Errorf("structure state is invalid"))
+	}
+	return snaps[0].Value, nil
+}
+
+// TypeOf returns the structure type stored in a value.
+func TypeOf(value []byte) (uint8, error) {
+	st, _, _, err := unwrapOp(value)
+	return uint8(st), err
+}
+
+// SimHashFingerprint returns the fingerprint of a SimHash state value.
+func (p *ProbabilisticStore) SimHashFingerprint(value []byte) (uint64, error) {
+	st, inner, err := innerRecords([]types.Record{{Value: value}})
+	if err != nil {
+		return 0, err
+	}
+	if st != typeSimHash {
+		return 0, types.New(types.ErrInvalidArg, "prob.simhashFingerprint", fmt.Errorf("structure is not a SimHash"))
+	}
+	sh, err := p.simhash.Reconstruct(inner)
+	if err != nil {
+		return 0, err
+	}
+	return sh.Fingerprint(), nil
+}
+
+// HammingDistanceOf returns the number of differing fingerprint bits.
+func HammingDistanceOf(a, b uint64) uint64 { return HammingDistance(a, b) }
 
 // CompactionSnapshot is called during LSM compaction when multiple records
 // for the same probabilistic structure key are being merged.
@@ -193,35 +219,17 @@ func (p *ProbabilisticStore) Query(records []types.Record, data []byte) (uint64,
 // Output: slice with a single SNAPSHOT record (or empty if the structure was deleted).
 //
 // Layout reminder:
-//   record.Value = wrapOp format: structType(1B) | op(1B) | payloadLen(8B) | payload
-//   Reconstruct expects inner format:             op(1B) | payloadLen(8B) | payload
+//
+//	record.Value = wrapOp format: structType(1B) | op(1B) | payloadLen(8B) | payload
+//	Reconstruct expects inner format:             op(1B) | payloadLen(8B) | payload
 func (p *ProbabilisticStore) CompactionSnapshot(records []types.Record) ([]types.Record, error) {
 	if len(records) == 0 {
 		return nil, nil
 	}
 
-	// Detect structure type from the first record's leading byte.
-	if len(records[0].Value) < 1 {
-		return nil, types.New(types.ErrCorruptedData, "prob.compactionSnapshot",
-			fmt.Errorf("record value too short"))
-	}
-	st := StructureType(records[0].Value[0])
-
-	// Strip the structType byte so each individual store's Reconstruct gets
-	// the inner encodeOp format it expects: op(1B) | payloadLen(8B) | payload.
-	inner := make([]types.Record, len(records))
-	for i, r := range records {
-		if len(r.Value) < 1 {
-			return nil, types.New(types.ErrCorruptedData, "prob.compactionSnapshot",
-				fmt.Errorf("record value too short at index %d", i))
-		}
-		inner[i] = types.Record{
-			Key:       r.Key,
-			Value:     r.Value[1:],
-			Timestamp: r.Timestamp,
-			Tombstone: r.Tombstone,
-			TTL:       r.TTL,
-		}
+	st, inner, err := innerRecords(records)
+	if err != nil {
+		return nil, err
 	}
 
 	newestTs := records[len(records)-1].Timestamp

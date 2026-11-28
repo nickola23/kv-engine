@@ -1,9 +1,9 @@
 package probabilistic
 
 import (
-	"fmt"
-	"encoding/binary"
 	"KVengine-NASP/pkg/types"
+	"encoding/binary"
+	"fmt"
 )
 
 // Probabilistic data structure for similarity estimation.
@@ -98,6 +98,9 @@ func DeserializeSimHash(serializedData []byte) (*SimHash, error) {
 	}
 
 	numBits := int(binary.LittleEndian.Uint64(serializedData[0:8]))
+	if numBits <= 0 || numBits > 64 {
+		return nil, types.New(types.ErrCorruptedData, "simhash.deserialize", fmt.Errorf("invalid bit count"))
+	}
 	expectedLength := 8 + numBits*4
 	if len(serializedData) != expectedLength {
 		return nil, types.New(types.ErrCorruptedData, "simhash.deserialize", fmt.Errorf("invalid data length"))
@@ -106,7 +109,7 @@ func DeserializeSimHash(serializedData []byte) (*SimHash, error) {
 	vector := make([]int, numBits)
 	offset := 8
 	for i := 0; i < numBits; i++ {
-		vector[i] = int(binary.LittleEndian.Uint32(serializedData[offset : offset+4]))
+		vector[i] = int(int32(binary.LittleEndian.Uint32(serializedData[offset : offset+4])))
 		offset += 4
 	}
 
