@@ -4,503 +4,252 @@ import (
 	"KVengine-NASP/pkg/types"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 )
 
-// IncrementalBackupManager manages incremental backups
+// IncrementalBackupManager creates backups that only copy files which are new
+// or changed since the previous backup in the chain. Every manifest lists the
+// complete file set of the database at backup time and, for each file, the
+// backup directory that physically holds its copy — so restoring reproduces
+// exactly that file set (files deleted since the base backup do not come back).
 type IncrementalBackupManager struct {
-	dataDir   string // Directory containing SSTable files
-	walDir    string // WAL directory
-	backupDir string // Base directory for incremental backups
+	sstableDir string
+	walDir     string
+	backupDir  string
 }
 
-// BackupManifest tracks which files have been backed up
+// BackupManifest describes one backup in the chain.
 type BackupManifest struct {
-	BackupName    string              // Name of this backup
-	Timestamp     time.Time           // When backup was created
-	ParentBackup  string              // Name of parent backup (empty for first full backup)
-	IsIncremental bool                // True if this is incremental, false if full
-	Files         map[string]FileInfo // Files in this backup
+	BackupName    string
+	Timestamp     time.Time
+	ParentBackup  string // empty for the base (full) backup of a chain
+	IsIncremental bool
+	Files         map[string]FileInfo // key: "data/<file>" or "wal/<file>"
 }
 
-// FileInfo contains metadata about a backed up file
+// FileInfo contains metadata about a backed up file.
 type FileInfo struct {
-	Path          string    // Relative path from data/wal root
-	Size          int64     // File size in bytes
-	ModTime       time.Time // Last modification time
-	IsNewInBackup bool      // True if this file is new in this backup
+	Path          string
+	Size          int64
+	ModTime       time.Time
+	IsNewInBackup bool   // the file was copied by this backup
+	StoredIn      string // name of the backup directory holding the copy
 }
 
-// NewIncrementalBackupManager creates a new incremental backup manager
-func NewIncrementalBackupManager(dataDir, walDir, backupDir string) *IncrementalBackupManager {
-	return &IncrementalBackupManager{
-		dataDir:   dataDir,
-		walDir:    walDir,
-		backupDir: backupDir,
-	}
+const manifestName = "manifest.json"
+
+// NewIncrementalBackupManager creates a new incremental backup manager.
+func NewIncrementalBackupManager(sstableDir, walDir, backupDir string) *IncrementalBackupManager {
+	return &IncrementalBackupManager{sstableDir: sstableDir, walDir: walDir, backupDir: backupDir}
 }
 
-// IncrementalBackup creates an incremental backup based on the last backup
-func (ibm *IncrementalBackupManager) IncrementalBackup() error {
-	// Get the latest backup to use as base
-	lastBackup, err := ibm.getLatestBackup()
-	if err != nil || lastBackup == "" {
-		// No previous backup exists, create a full backup
-		return ibm.createFullBackup()
-	}
-
-	// Load manifest from last backup
-	lastManifest, err := ibm.loadManifest(lastBackup)
+// IncrementalBackup creates a backup relative to the latest one (or a base
+// backup when none exists) and returns its name.
+func (ibm *IncrementalBackupManager) IncrementalBackup() (string, error) {
+	last, err := ibm.latestManifest()
 	if err != nil {
-		return types.New(types.ErrIO, "IncrementalBackup.LoadManifest", err)
+		return "", types.New(types.ErrBackup, "IncrementalBackup", err)
 	}
 
-	// Create new backup directory
-	timestamp := time.Now().Format("20060102_150405")
-	backupName := fmt.Sprintf("incremental_%s", timestamp)
-	backupPath := filepath.Join(ibm.backupDir, backupName)
-
-	if err := os.MkdirAll(backupPath, 0755); err != nil {
-		return types.New(types.ErrIO, "IncrementalBackup.MkdirBackup", err)
+	isIncremental := last != nil
+	prefix := "base_"
+	if isIncremental {
+		prefix = "incremental_"
+	}
+	name := prefix + uniqueStamp()
+	path := filepath.Join(ibm.backupDir, name)
+	if err := os.MkdirAll(path, 0755); err != nil {
+		return "", types.New(types.ErrBackup, "IncrementalBackup", err)
 	}
 
-	// Create subdirectories
-	dataBackupPath := filepath.Join(backupPath, "data")
-	walBackupPath := filepath.Join(backupPath, "wal")
-
-	if err := os.MkdirAll(dataBackupPath, 0755); err != nil {
-		return types.New(types.ErrIO, "IncrementalBackup.MkdirData", err)
-	}
-
-	if err := os.MkdirAll(walBackupPath, 0755); err != nil {
-		return types.New(types.ErrIO, "IncrementalBackup.MkdirWAL", err)
-	}
-
-	// Create new manifest
-	newManifest := &BackupManifest{
-		BackupName:    backupName,
-		Timestamp:     time.Now(),
-		ParentBackup:  lastBackup,
-		IsIncremental: true,
-		Files:         make(map[string]FileInfo),
-	}
-
-	// Copy only changed/new files from data directory
-	if err := ibm.copyChangedFiles(ibm.dataDir, dataBackupPath, "data", lastManifest, newManifest); err != nil {
-		os.RemoveAll(backupPath)
-		return types.New(types.ErrIO, "IncrementalBackup.CopyData", err)
-	}
-
-	// Copy only changed/new files from WAL directory
-	if err := ibm.copyChangedFiles(ibm.walDir, walBackupPath, "wal", lastManifest, newManifest); err != nil {
-		os.RemoveAll(backupPath)
-		return types.New(types.ErrIO, "IncrementalBackup.CopyWAL", err)
-	}
-
-	// Save manifest
-	if err := ibm.saveManifest(backupPath, newManifest); err != nil {
-		os.RemoveAll(backupPath)
-		return types.New(types.ErrIO, "IncrementalBackup.SaveManifest", err)
-	}
-
-	return nil
-}
-
-// createFullBackup creates a full backup (used when no previous backup exists)
-func (ibm *IncrementalBackupManager) createFullBackup() error {
-	timestamp := time.Now().Format("20060102_150405")
-	backupName := fmt.Sprintf("full_%s", timestamp)
-	backupPath := filepath.Join(ibm.backupDir, backupName)
-
-	// Ensure backup directory exists
-	if err := os.MkdirAll(ibm.backupDir, 0755); err != nil {
-		return types.New(types.ErrIO, "createFullBackup.MkdirAll", err)
-	}
-
-	if err := os.MkdirAll(backupPath, 0755); err != nil {
-		return types.New(types.ErrIO, "createFullBackup.MkdirBackup", err)
-	}
-
-	// Create subdirectories
-	dataBackupPath := filepath.Join(backupPath, "data")
-	walBackupPath := filepath.Join(backupPath, "wal")
-
-	if err := os.MkdirAll(dataBackupPath, 0755); err != nil {
-		return types.New(types.ErrIO, "createFullBackup.MkdirData", err)
-	}
-
-	if err := os.MkdirAll(walBackupPath, 0755); err != nil {
-		return types.New(types.ErrIO, "createFullBackup.MkdirWAL", err)
-	}
-
-	// Create manifest
 	manifest := &BackupManifest{
-		BackupName:    backupName,
+		BackupName:    name,
 		Timestamp:     time.Now(),
-		ParentBackup:  "",
-		IsIncremental: false,
+		IsIncremental: isIncremental,
 		Files:         make(map[string]FileInfo),
 	}
-
-	// Copy all files from data directory
-	if err := ibm.copyAllFiles(ibm.dataDir, dataBackupPath, "data", manifest); err != nil {
-		os.RemoveAll(backupPath)
-		return types.New(types.ErrIO, "createFullBackup.CopyData", err)
+	if last != nil {
+		manifest.ParentBackup = last.BackupName
 	}
 
-	// Copy all files from WAL directory
-	if err := ibm.copyAllFiles(ibm.walDir, walBackupPath, "wal", manifest); err != nil {
-		os.RemoveAll(backupPath)
-		return types.New(types.ErrIO, "createFullBackup.CopyWAL", err)
+	for _, src := range []struct{ dir, prefix string }{{ibm.sstableDir, "data"}, {ibm.walDir, "wal"}} {
+		if err := ibm.collect(src.dir, src.prefix, path, last, manifest); err != nil {
+			os.RemoveAll(path)
+			return "", types.New(types.ErrBackup, "IncrementalBackup.Copy", err)
+		}
 	}
 
-	// Save manifest
-	if err := ibm.saveManifest(backupPath, manifest); err != nil {
-		os.RemoveAll(backupPath)
-		return types.New(types.ErrIO, "createFullBackup.SaveManifest", err)
+	if err := saveManifest(path, manifest); err != nil {
+		os.RemoveAll(path)
+		return "", types.New(types.ErrBackup, "IncrementalBackup.SaveManifest", err)
 	}
-
-	return nil
+	return name, nil
 }
 
-// copyChangedFiles copies only files that are new or modified since last backup
-func (ibm *IncrementalBackupManager) copyChangedFiles(sourceDir, targetDir, prefix string, lastManifest, newManifest *BackupManifest) error {
+func (ibm *IncrementalBackupManager) collect(sourceDir, prefix, backupPath string, last, manifest *BackupManifest) error {
 	if _, err := os.Stat(sourceDir); os.IsNotExist(err) {
-		return nil // Source doesn't exist, skip
-	}
-
-	return filepath.Walk(sourceDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return err
-		}
-
-		// Get relative path
-		relPath, err := filepath.Rel(sourceDir, path)
-		if err != nil {
-			return err
-		}
-
-		// Create key for manifest (prefix/relPath)
-		fileKey := filepath.Join(prefix, relPath)
-
-		// Check if file exists in last backup
-		lastFileInfo, existsInLast := lastManifest.Files[fileKey]
-
-		// Check if file is new or modified
-		isNewOrModified := !existsInLast ||
-			info.Size() != lastFileInfo.Size ||
-			info.ModTime().After(lastFileInfo.ModTime)
-
-		if isNewOrModified {
-			// Copy the file
-			targetPath := filepath.Join(targetDir, relPath)
-			targetDirPath := filepath.Dir(targetPath)
-
-			if err := os.MkdirAll(targetDirPath, 0755); err != nil {
-				return err
-			}
-
-			if err := ibm.copyFile(path, targetPath); err != nil {
-				return err
-			}
-
-			// Add to new manifest
-			newManifest.Files[fileKey] = FileInfo{
-				Path:          fileKey,
-				Size:          info.Size(),
-				ModTime:       info.ModTime(),
-				IsNewInBackup: true,
-			}
-		} else {
-			// File unchanged, just reference it in manifest
-			newManifest.Files[fileKey] = FileInfo{
-				Path:          fileKey,
-				Size:          info.Size(),
-				ModTime:       info.ModTime(),
-				IsNewInBackup: false,
-			}
-		}
-
 		return nil
-	})
-}
-
-// copyAllFiles copies all files (for full backup)
-func (ibm *IncrementalBackupManager) copyAllFiles(sourceDir, targetDir, prefix string, manifest *BackupManifest) error {
-	if _, err := os.Stat(sourceDir); os.IsNotExist(err) {
-		return nil // Source doesn't exist, skip
 	}
-
 	return filepath.Walk(sourceDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
 			return err
 		}
-
-		// Get relative path
-		relPath, err := filepath.Rel(sourceDir, path)
+		rel, err := filepath.Rel(sourceDir, path)
 		if err != nil {
 			return err
 		}
+		key := prefix + "/" + filepath.ToSlash(rel)
 
-		// Copy file
-		targetPath := filepath.Join(targetDir, relPath)
-		targetDirPath := filepath.Dir(targetPath)
-
-		if err := os.MkdirAll(targetDirPath, 0755); err != nil {
+		if last != nil {
+			if prev, ok := last.Files[key]; ok && prev.Size == info.Size() && prev.ModTime.Equal(info.ModTime()) && prev.StoredIn != "" {
+				manifest.Files[key] = FileInfo{Path: key, Size: prev.Size, ModTime: prev.ModTime, StoredIn: prev.StoredIn}
+				return nil
+			}
+		}
+		if err := copyFile(path, filepath.Join(backupPath, filepath.FromSlash(key))); err != nil {
 			return err
 		}
-
-		if err := ibm.copyFile(path, targetPath); err != nil {
-			return err
-		}
-
-		// Add to manifest
-		fileKey := filepath.Join(prefix, relPath)
-		manifest.Files[fileKey] = FileInfo{
-			Path:          fileKey,
+		manifest.Files[key] = FileInfo{
+			Path:          key,
 			Size:          info.Size(),
 			ModTime:       info.ModTime(),
 			IsNewInBackup: true,
+			StoredIn:      manifest.BackupName,
 		}
-
 		return nil
 	})
 }
 
-// copyFile copies a single file
-func (ibm *IncrementalBackupManager) copyFile(source, destination string) error {
-	sourceFile, err := os.Open(source)
+func saveManifest(backupPath string, manifest *BackupManifest) error {
+	data, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return err
 	}
-	defer sourceFile.Close()
-
-	destFile, err := os.Create(destination)
-	if err != nil {
-		return err
-	}
-	defer destFile.Close()
-
-	_, err = io.Copy(destFile, sourceFile)
-	if err != nil {
-		return err
-	}
-
-	return destFile.Sync()
+	return os.WriteFile(filepath.Join(backupPath, manifestName), data, 0644)
 }
 
-// saveManifest saves the backup manifest to a JSON file
-func (ibm *IncrementalBackupManager) saveManifest(backupPath string, manifest *BackupManifest) error {
-	manifestPath := filepath.Join(backupPath, "manifest.json")
-
-	file, err := os.Create(manifestPath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	encoder := json.NewEncoder(file)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(manifest)
-}
-
-// loadManifest loads a backup manifest from a JSON file
-func (ibm *IncrementalBackupManager) loadManifest(backupName string) (*BackupManifest, error) {
-	backupPath := filepath.Join(ibm.backupDir, backupName)
-	manifestPath := filepath.Join(backupPath, "manifest.json")
-
-	file, err := os.Open(manifestPath)
+func (ibm *IncrementalBackupManager) loadManifest(name string) (*BackupManifest, error) {
+	data, err := os.ReadFile(filepath.Join(ibm.backupDir, name, manifestName))
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
-
-	var manifest BackupManifest
-	decoder := json.NewDecoder(file)
-	if err := decoder.Decode(&manifest); err != nil {
+	var m BackupManifest
+	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, err
 	}
-
-	return &manifest, nil
+	return &m, nil
 }
 
-// getLatestBackup returns the name of the most recent backup
-func (ibm *IncrementalBackupManager) getLatestBackup() (string, error) {
+// latestManifest returns the newest backup that has a manifest, or nil.
+func (ibm *IncrementalBackupManager) latestManifest() (*BackupManifest, error) {
+	names, err := ibm.List()
+	if err != nil {
+		return nil, err
+	}
+	var latest *BackupManifest
+	for _, n := range names {
+		m, err := ibm.loadManifest(n)
+		if err != nil {
+			continue
+		}
+		if latest == nil || m.Timestamp.After(latest.Timestamp) {
+			latest = m
+		}
+	}
+	return latest, nil
+}
+
+// List returns all backups (directories with a manifest), oldest first.
+func (ibm *IncrementalBackupManager) List() ([]string, error) {
 	entries, err := os.ReadDir(ibm.backupDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", nil
+			return []string{}, nil
 		}
-		return "", err
+		return nil, types.New(types.ErrBackup, "IncrementalBackupManager.List", err)
 	}
-
-	var latestBackup string
-	var latestTime time.Time
-
-	for _, entry := range entries {
-		if !entry.IsDir() {
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() {
 			continue
 		}
-
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-
-		if info.ModTime().After(latestTime) {
-			latestTime = info.ModTime()
-			latestBackup = entry.Name()
+		if _, err := os.Stat(filepath.Join(ibm.backupDir, e.Name(), manifestName)); err == nil {
+			out = append(out, e.Name())
 		}
 	}
-
-	return latestBackup, nil
+	sort.Strings(out)
+	return out, nil
 }
 
-// Restore restores data from an incremental backup chain
-func (ibm *IncrementalBackupManager) Restore(path string) error {
-	var backupPath string
-
-	// Check if path is absolute or relative
-	if filepath.IsAbs(path) {
-		backupPath = path
-	} else {
-		backupPath = filepath.Join(ibm.backupDir, path)
+// Exists reports whether an incremental-chain backup with this name exists.
+func (ibm *IncrementalBackupManager) Exists(name string) bool {
+	if name == "" {
+		return false
 	}
+	_, err := os.Stat(filepath.Join(ibm.backupDir, name, manifestName))
+	return err == nil
+}
 
-	// Load manifest
-	backupName := filepath.Base(backupPath)
-	manifest, err := ibm.loadManifest(backupName)
+// Restore reproduces the exact file set recorded in the backup's manifest.
+// The engine must be reopened afterwards.
+func (ibm *IncrementalBackupManager) Restore(name string) error {
+	name = filepath.Base(name)
+	manifest, err := ibm.loadManifest(name)
 	if err != nil {
-		return types.New(types.ErrIO, "Restore.LoadManifest", err)
+		return types.New(types.ErrKeyNotFound, "IncrementalBackupManager.Restore", fmt.Errorf("backup %s: %w", name, err))
 	}
 
-	// Build restore chain (from oldest to newest)
-	chain := []string{backupName}
-	currentBackup := manifest.ParentBackup
-
-	for currentBackup != "" {
-		chain = append([]string{currentBackup}, chain...)
-		parentManifest, err := ibm.loadManifest(currentBackup)
-		if err != nil {
-			return types.New(types.ErrIO, "Restore.LoadParentManifest", err)
-		}
-		currentBackup = parentManifest.ParentBackup
-	}
-
-	// Clear existing data
-	if err := os.RemoveAll(ibm.dataDir); err != nil {
-		return types.New(types.ErrIO, "Restore.RemoveData", err)
-	}
-
-	if err := os.RemoveAll(ibm.walDir); err != nil {
-		return types.New(types.ErrIO, "Restore.RemoveWAL", err)
-	}
-
-	// Recreate directories
-	if err := os.MkdirAll(ibm.dataDir, 0755); err != nil {
-		return types.New(types.ErrIO, "Restore.MkdirData", err)
-	}
-
-	if err := os.MkdirAll(ibm.walDir, 0755); err != nil {
-		return types.New(types.ErrIO, "Restore.MkdirWAL", err)
-	}
-
-	// Restore files from each backup in chain
-	for _, backupInChain := range chain {
-		if err := ibm.restoreFromBackup(backupInChain); err != nil {
-			return types.New(types.ErrIO, "Restore.RestoreFromBackup", err)
+	// Verify every referenced copy exists before touching the live data.
+	for key, fi := range manifest.Files {
+		if _, err := os.Stat(filepath.Join(ibm.backupDir, fi.StoredIn, filepath.FromSlash(key))); err != nil {
+			return types.New(types.ErrBackup, "IncrementalBackupManager.Restore",
+				fmt.Errorf("file %s missing from backup %s", key, fi.StoredIn))
 		}
 	}
 
+	if err := resetDir(ibm.sstableDir); err != nil {
+		return types.New(types.ErrBackup, "IncrementalBackupManager.Restore", err)
+	}
+	if err := resetDir(ibm.walDir); err != nil {
+		return types.New(types.ErrBackup, "IncrementalBackupManager.Restore", err)
+	}
+
+	for key, fi := range manifest.Files {
+		var target string
+		switch {
+		case strings.HasPrefix(key, "data/"):
+			target = filepath.Join(ibm.sstableDir, filepath.FromSlash(strings.TrimPrefix(key, "data/")))
+		case strings.HasPrefix(key, "wal/"):
+			target = filepath.Join(ibm.walDir, filepath.FromSlash(strings.TrimPrefix(key, "wal/")))
+		default:
+			continue
+		}
+		if err := copyFile(filepath.Join(ibm.backupDir, fi.StoredIn, filepath.FromSlash(key)), target); err != nil {
+			return types.New(types.ErrBackup, "IncrementalBackupManager.Restore", err)
+		}
+	}
 	return nil
 }
 
-// restoreFromBackup restores files from a single backup
-func (ibm *IncrementalBackupManager) restoreFromBackup(backupName string) error {
-	backupPath := filepath.Join(ibm.backupDir, backupName)
-	manifest, err := ibm.loadManifest(backupName)
-	if err != nil {
-		return err
-	}
-
-	// Restore only files that are new in this backup
-	for _, fileInfo := range manifest.Files {
-		if !fileInfo.IsNewInBackup {
-			continue // Skip files that weren't changed in this backup
+// GetBackupChain returns the chain of backups (oldest first) ending at name.
+func (ibm *IncrementalBackupManager) GetBackupChain(name string) ([]string, error) {
+	chain := []string{}
+	seen := map[string]bool{}
+	for current := name; current != ""; {
+		if seen[current] {
+			return nil, types.New(types.ErrCorruptedData, "GetBackupChain", fmt.Errorf("cycle in backup chain at %s", current))
 		}
-
-		// Determine source and target paths
-		var sourcePath, targetPath string
-
-		if filepath.HasPrefix(fileInfo.Path, "data") {
-			relPath, _ := filepath.Rel("data", fileInfo.Path)
-			sourcePath = filepath.Join(backupPath, "data", relPath)
-			targetPath = filepath.Join(ibm.dataDir, relPath)
-		} else if filepath.HasPrefix(fileInfo.Path, "wal") {
-			relPath, _ := filepath.Rel("wal", fileInfo.Path)
-			sourcePath = filepath.Join(backupPath, "wal", relPath)
-			targetPath = filepath.Join(ibm.walDir, relPath)
-		} else {
-			continue
-		}
-
-		// Create target directory
-		targetDir := filepath.Dir(targetPath)
-		if err := os.MkdirAll(targetDir, 0755); err != nil {
-			return err
-		}
-
-		// Copy file
-		if err := ibm.copyFile(sourcePath, targetPath); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// List returns all available backups
-func (ibm *IncrementalBackupManager) List() ([]string, error) {
-	if _, err := os.Stat(ibm.backupDir); os.IsNotExist(err) {
-		return []string{}, nil
-	}
-
-	entries, err := os.ReadDir(ibm.backupDir)
-	if err != nil {
-		return nil, types.New(types.ErrIO, "IncrementalBackupManager.List", err)
-	}
-
-	var backups []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			backups = append(backups, entry.Name())
-		}
-	}
-
-	return backups, nil
-}
-
-// GetBackupChain returns the chain of backups needed to restore a given backup
-func (ibm *IncrementalBackupManager) GetBackupChain(backupName string) ([]string, error) {
-	manifest, err := ibm.loadManifest(backupName)
-	if err != nil {
-		return nil, types.New(types.ErrIO, "GetBackupChain.LoadManifest", err)
-	}
-
-	chain := []string{backupName}
-	currentBackup := manifest.ParentBackup
-
-	for currentBackup != "" {
-		chain = append([]string{currentBackup}, chain...)
-		parentManifest, err := ibm.loadManifest(currentBackup)
+		seen[current] = true
+		m, err := ibm.loadManifest(current)
 		if err != nil {
-			return nil, types.New(types.ErrIO, "GetBackupChain.LoadParentManifest", err)
+			return nil, types.New(types.ErrBackup, "GetBackupChain", err)
 		}
-		currentBackup = parentManifest.ParentBackup
+		chain = append([]string{current}, chain...)
+		current = m.ParentBackup
 	}
-
 	return chain, nil
 }

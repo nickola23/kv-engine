@@ -5,226 +5,127 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 )
 
-// CheckpointManager manages checkpoint creation using hard links
+// CheckpointManager creates checkpoints with hard links.
+//
+// SSTables are immutable, so they are hard-linked (no data is copied). WAL
+// segments are still appended to after the checkpoint, so they are copied —
+// a hard link would share the inode and silently change the checkpoint.
 type CheckpointManager struct {
-	dataDir       string // Directory containing SSTable files
-	checkpointDir string // Base directory for checkpoints
+	sstableDir    string // directory containing SSTable files
+	checkpointDir string // base directory for checkpoints
 	walDir        string // WAL directory
 }
 
-// NewCheckpointManager creates a new checkpoint manager
-func NewCheckpointManager(dataDir, checkpointDir, walDir string) *CheckpointManager {
-	return &CheckpointManager{
-		dataDir:       dataDir,
-		checkpointDir: checkpointDir,
-		walDir:        walDir,
-	}
+// NewCheckpointManager creates a new checkpoint manager.
+func NewCheckpointManager(sstableDir, checkpointDir, walDir string) *CheckpointManager {
+	return &CheckpointManager{sstableDir: sstableDir, checkpointDir: checkpointDir, walDir: walDir}
 }
 
-// Checkpoint creates a new checkpoint using hard links
-// Returns the path to the checkpoint directory
-func (cm *CheckpointManager) Checkpoint() error {
-	// Create checkpoint directory with timestamp
-	timestamp := time.Now().Format("20060102_150405")
-	checkpointPath := filepath.Join(cm.checkpointDir, fmt.Sprintf("checkpoint_%s", timestamp))
+// Checkpoint creates a new checkpoint and returns its name.
+func (cm *CheckpointManager) Checkpoint() (string, error) {
+	name := "checkpoint_" + uniqueStamp()
+	path := filepath.Join(cm.checkpointDir, name)
 
-	// Ensure checkpoint base directory exists
-	if err := os.MkdirAll(cm.checkpointDir, 0755); err != nil {
-		return types.New(types.ErrIO, "CheckpointManager.Checkpoint.MkdirAll", err)
+	if err := os.MkdirAll(path, 0755); err != nil {
+		return "", types.New(types.ErrBackup, "CheckpointManager.Checkpoint", err)
 	}
-
-	// Create specific checkpoint directory
-	if err := os.MkdirAll(checkpointPath, 0755); err != nil {
-		return types.New(types.ErrIO, "CheckpointManager.Checkpoint.MkdirCheckpoint", err)
+	if err := linkTree(cm.sstableDir, filepath.Join(path, "data")); err != nil {
+		os.RemoveAll(path)
+		return "", types.New(types.ErrBackup, "CheckpointManager.Checkpoint.LinkData", err)
 	}
-
-	// Create subdirectories for data and WAL
-	dataCheckpointPath := filepath.Join(checkpointPath, "data")
-	walCheckpointPath := filepath.Join(checkpointPath, "wal")
-
-	if err := os.MkdirAll(dataCheckpointPath, 0755); err != nil {
-		return types.New(types.ErrIO, "CheckpointManager.Checkpoint.MkdirData", err)
+	if err := copyTree(cm.walDir, filepath.Join(path, "wal")); err != nil {
+		os.RemoveAll(path)
+		return "", types.New(types.ErrBackup, "CheckpointManager.Checkpoint.CopyWAL", err)
 	}
-
-	if err := os.MkdirAll(walCheckpointPath, 0755); err != nil {
-		return types.New(types.ErrIO, "CheckpointManager.Checkpoint.MkdirWAL", err)
-	}
-
-	// Create hard links for all SSTable files
-	if err := cm.linkDirectory(cm.dataDir, dataCheckpointPath); err != nil {
-		// Clean up on failure
-		os.RemoveAll(checkpointPath)
-		return types.New(types.ErrIO, "CheckpointManager.Checkpoint.LinkData", err)
-	}
-
-	// Create hard links for all WAL files
-	if err := cm.linkDirectory(cm.walDir, walCheckpointPath); err != nil {
-		// Clean up on failure
-		os.RemoveAll(checkpointPath)
-		return types.New(types.ErrIO, "CheckpointManager.Checkpoint.LinkWAL", err)
-	}
-
-	return nil
+	return name, nil
 }
 
-// linkDirectory creates hard links for all files in source directory to target directory
-func (cm *CheckpointManager) linkDirectory(sourceDir, targetDir string) error {
-	// Check if source directory exists
-	if _, err := os.Stat(sourceDir); os.IsNotExist(err) {
-		// Source doesn't exist, that's okay (might not have files yet)
-		return nil
-	}
-
-	// Walk through source directory
-	return filepath.Walk(sourceDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		// Skip directories
-		if info.IsDir() {
-			return nil
-		}
-
-		// Get relative path
-		relPath, err := filepath.Rel(sourceDir, path)
-		if err != nil {
-			return err
-		}
-
-		// Target path
-		targetPath := filepath.Join(targetDir, relPath)
-
-		// Create target directory if needed
-		targetDirPath := filepath.Dir(targetPath)
-		if err := os.MkdirAll(targetDirPath, 0755); err != nil {
-			return err
-		}
-
-		// Create hard link
-		if err := os.Link(path, targetPath); err != nil {
-			return fmt.Errorf("failed to create hard link from %s to %s: %w", path, targetPath, err)
-		}
-
-		return nil
-	})
-}
-
-// List returns all available checkpoints
+// List returns all available checkpoints, oldest first.
 func (cm *CheckpointManager) List() ([]string, error) {
-	// Check if checkpoint directory exists
-	if _, err := os.Stat(cm.checkpointDir); os.IsNotExist(err) {
-		return []string{}, nil
-	}
-
 	entries, err := os.ReadDir(cm.checkpointDir)
 	if err != nil {
-		return nil, types.New(types.ErrIO, "CheckpointManager.List", err)
+		if os.IsNotExist(err) {
+			return []string{}, nil
+		}
+		return nil, types.New(types.ErrBackup, "CheckpointManager.List", err)
 	}
-
-	var checkpoints []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			checkpoints = append(checkpoints, entry.Name())
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() {
+			out = append(out, e.Name())
 		}
 	}
-
-	return checkpoints, nil
+	sort.Strings(out)
+	return out, nil
 }
 
-// Delete removes a specific checkpoint
-func (cm *CheckpointManager) Delete(checkpointName string) error {
-	checkpointPath := filepath.Join(cm.checkpointDir, checkpointName)
+// Exists reports whether a checkpoint with this name exists.
+func (cm *CheckpointManager) Exists(name string) bool {
+	return name != "" && dirExists(filepath.Join(cm.checkpointDir, name))
+}
 
-	if err := os.RemoveAll(checkpointPath); err != nil {
-		return types.New(types.ErrIO, "CheckpointManager.Delete", err)
+// Delete removes a specific checkpoint.
+func (cm *CheckpointManager) Delete(name string) error {
+	if err := os.RemoveAll(filepath.Join(cm.checkpointDir, name)); err != nil {
+		return types.New(types.ErrBackup, "CheckpointManager.Delete", err)
 	}
-
 	return nil
 }
 
-// Restore restores data from a checkpoint
-// This copies files back from checkpoint to main data/wal directories
-func (cm *CheckpointManager) Restore(checkpointName string) error {
-	checkpointPath := filepath.Join(cm.checkpointDir, checkpointName)
-
-	// Check if checkpoint exists
-	if _, err := os.Stat(checkpointPath); os.IsNotExist(err) {
+// Restore replaces the SSTable and WAL directories with the checkpoint's
+// contents. The engine must be reopened afterwards.
+func (cm *CheckpointManager) Restore(name string) error {
+	path := filepath.Join(cm.checkpointDir, name)
+	if !dirExists(path) {
 		return types.New(types.ErrKeyNotFound, "CheckpointManager.Restore",
-			fmt.Errorf("checkpoint %s not found", checkpointName))
+			fmt.Errorf("checkpoint %s not found", name))
 	}
-
-	dataCheckpointPath := filepath.Join(checkpointPath, "data")
-	walCheckpointPath := filepath.Join(checkpointPath, "wal")
-
-	// Clear existing data
-	if err := os.RemoveAll(cm.dataDir); err != nil {
-		return types.New(types.ErrIO, "CheckpointManager.Restore.RemoveData", err)
+	if err := resetDir(cm.sstableDir); err != nil {
+		return types.New(types.ErrBackup, "CheckpointManager.Restore", err)
 	}
-
-	if err := os.RemoveAll(cm.walDir); err != nil {
-		return types.New(types.ErrIO, "CheckpointManager.Restore.RemoveWAL", err)
+	if err := resetDir(cm.walDir); err != nil {
+		return types.New(types.ErrBackup, "CheckpointManager.Restore", err)
 	}
-
-	// Recreate directories
-	if err := os.MkdirAll(cm.dataDir, 0755); err != nil {
-		return types.New(types.ErrIO, "CheckpointManager.Restore.MkdirData", err)
+	// The checkpoint's SSTables stay immutable, so linking them back is safe.
+	if err := linkTree(filepath.Join(path, "data"), cm.sstableDir); err != nil {
+		return types.New(types.ErrBackup, "CheckpointManager.Restore.LinkData", err)
 	}
-
-	if err := os.MkdirAll(cm.walDir, 0755); err != nil {
-		return types.New(types.ErrIO, "CheckpointManager.Restore.MkdirWAL", err)
+	if err := copyTree(filepath.Join(path, "wal"), cm.walDir); err != nil {
+		return types.New(types.ErrBackup, "CheckpointManager.Restore.CopyWAL", err)
 	}
-
-	// Copy files back (we use hard links again)
-	if err := cm.linkDirectory(dataCheckpointPath, cm.dataDir); err != nil {
-		return types.New(types.ErrIO, "CheckpointManager.Restore.LinkData", err)
-	}
-
-	if err := cm.linkDirectory(walCheckpointPath, cm.walDir); err != nil {
-		return types.New(types.ErrIO, "CheckpointManager.Restore.LinkWAL", err)
-	}
-
 	return nil
 }
 
-// GetCheckpointPath returns the full path to a checkpoint
-func (cm *CheckpointManager) GetCheckpointPath(checkpointName string) string {
-	return filepath.Join(cm.checkpointDir, checkpointName)
+// GetCheckpointPath returns the full path to a checkpoint.
+func (cm *CheckpointManager) GetCheckpointPath(name string) string {
+	return filepath.Join(cm.checkpointDir, name)
 }
 
-// GetCheckpointInfo returns information about a checkpoint
+// CheckpointInfo describes a checkpoint.
 type CheckpointInfo struct {
 	Name      string
 	Path      string
 	CreatedAt time.Time
-	Size      int64 // Total size in bytes (approximate)
+	Size      int64 // total size in bytes (hard-linked files counted fully)
 }
 
-// GetInfo returns detailed information about a checkpoint
-func (cm *CheckpointManager) GetInfo(checkpointName string) (*CheckpointInfo, error) {
-	checkpointPath := filepath.Join(cm.checkpointDir, checkpointName)
-
-	info, err := os.Stat(checkpointPath)
+// GetInfo returns detailed information about a checkpoint.
+func (cm *CheckpointManager) GetInfo(name string) (*CheckpointInfo, error) {
+	path := filepath.Join(cm.checkpointDir, name)
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, types.New(types.ErrKeyNotFound, "CheckpointManager.GetInfo", err)
 	}
-
-	// Calculate total size
-	var totalSize int64
-	filepath.Walk(checkpointPath, func(path string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
-			totalSize += info.Size()
+	var total int64
+	filepath.Walk(path, func(p string, fi os.FileInfo, err error) error {
+		if err == nil && !fi.IsDir() {
+			total += fi.Size()
 		}
 		return nil
 	})
-
-	return &CheckpointInfo{
-		Name:      checkpointName,
-		Path:      checkpointPath,
-		CreatedAt: info.ModTime(),
-		Size:      totalSize,
-	}, nil
+	return &CheckpointInfo{Name: name, Path: path, CreatedAt: info.ModTime(), Size: total}, nil
 }

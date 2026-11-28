@@ -1,43 +1,20 @@
 package lsm
 
-// Handle carries metadata about one on-disk SSTable and provides
-// helper methods for the path of each component file.
-//
-// Single-file naming convention (singleFile=true):
-//   <base>.sst.data
-//   <base>.sst.index
-//   <base>.sst.summary
-//   <base>.sst.filter
-//   <base>.sst.merkle
-//
-// Multi-file naming convention (singleFile=false):
-//   <base>.data
-//   <base>.index
-//   <base>.summary
-//   <base>.filter
-//   <base>.merkle
-//
-// The single-file sentinel used by loadFromDisk is ".sst.data" and the
-// multi-file sentinel is ".data". After stripping the sentinel the base
-// path is clean (no leftover suffix), so handle paths are always correct.
-type Handle struct {
-	level      int
-	path       string // base path WITHOUT any extension, e.g. "data/sstables/sstable_0_123_1"
-	minKey     string
-	maxKey     string
-	sizeB      int64 // approximate data-file size in bytes
-	singleFile bool
-}
+import "KVengine-NASP/internal/sstable"
 
-func newHandle(level int, path, minKey, maxKey string, sizeB int64, singleFile bool) *Handle {
-	return &Handle{
-		level:      level,
-		path:       path,
-		minKey:     minKey,
-		maxKey:     maxKey,
-		sizeB:      sizeB,
-		singleFile: singleFile,
-	}
+// Handle describes one SSTable registered in the tree.
+//
+// File naming: <SSTableDir>/sstable_<level>_<seq>{.sst | .meta,.data,...}
+// seq is a tree-wide, monotonically increasing sequence number: a larger seq
+// means the table was written later.
+type Handle struct {
+	level  int
+	seq    uint64
+	path   string // base path without extension
+	minKey string
+	maxKey string
+	sizeB  int64
+	table  *sstable.Table
 }
 
 // engine.SSTableHandle interface
@@ -46,40 +23,15 @@ func (h *Handle) Path() string   { return h.path }
 func (h *Handle) MinKey() string { return h.minKey }
 func (h *Handle) MaxKey() string { return h.maxKey }
 
-// ── Component path helpers ────────────────────────────────────────────────────
-// Always use these; never build paths by hand.
+func (h *Handle) Seq() uint64           { return h.seq }
+func (h *Handle) SizeBytes() int64      { return h.sizeB }
+func (h *Handle) Table() *sstable.Table { return h.table }
+func (h *Handle) RecordCount() uint64   { return h.table.RecordCount() }
 
-func (h *Handle) DataPath() string {
-	if h.singleFile {
-		return h.path + ".sst.data"
-	}
-	return h.path + ".data"
+func (h *Handle) overlaps(min, max string) bool {
+	return !(h.maxKey < min || h.minKey > max)
 }
 
-func (h *Handle) IndexPath() string {
-	if h.singleFile {
-		return h.path + ".sst.index"
-	}
-	return h.path + ".index"
-}
-
-func (h *Handle) SummaryPath() string {
-	if h.singleFile {
-		return h.path + ".sst.summary"
-	}
-	return h.path + ".summary"
-}
-
-func (h *Handle) FilterPath() string {
-	if h.singleFile {
-		return h.path + ".sst.filter"
-	}
-	return h.path + ".filter"
-}
-
-func (h *Handle) MerklePath() string {
-	if h.singleFile {
-		return h.path + ".sst.merkle"
-	}
-	return h.path + ".merkle"
+func (h *Handle) mayContain(key string) bool {
+	return key >= h.minKey && key <= h.maxKey
 }

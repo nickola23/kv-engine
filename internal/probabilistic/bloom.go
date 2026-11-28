@@ -1,17 +1,17 @@
 package probabilistic
 
 import (
-	"fmt"
-	"encoding/binary"
 	"KVengine-NASP/pkg/types"
+	"encoding/binary"
+	"fmt"
 )
 
 // Probabilistic data structure for membership checks.
 type BloomFilter struct {
-	bitCount 	uint64
-	hashCount 	uint64
-	bitset 		[]byte
-	hashSeeds 	[]uint64
+	bitCount  uint64
+	hashCount uint64
+	bitset    []byte
+	hashSeeds []uint64
 }
 
 // Creates a new Bloom Filter using expected number of elements and false positive probability.
@@ -21,7 +21,13 @@ func NewBloomFilter(expectedElements uint64, falsePositiveRate float64) (*BloomF
 	}
 
 	bitCount := bloomM(expectedElements, falsePositiveRate)
+	if bitCount < 8 {
+		bitCount = 8
+	}
 	hashCount := bloomK(bitCount, expectedElements)
+	if hashCount < 1 {
+		hashCount = 1
+	}
 
 	byteSize := (bitCount + 7) / 8
 	bitset := make([]byte, byteSize)
@@ -32,10 +38,10 @@ func NewBloomFilter(expectedElements uint64, falsePositiveRate float64) (*BloomF
 	}
 
 	return &BloomFilter{
-		bitCount:        	bitCount,
-		hashCount:  		hashCount,
-		bitset:             bitset,
-		hashSeeds:          hashSeeds,
+		bitCount:  bitCount,
+		hashCount: hashCount,
+		bitset:    bitset,
+		hashSeeds: hashSeeds,
 	}, nil
 }
 
@@ -94,7 +100,6 @@ func (bloom *BloomFilter) Merge(otherBloomFilter *BloomFilter) error {
 	return nil
 }
 
-
 // Converts the Bloom Filter into a binary representation.
 // Layout:[8 bytes bitCount][8 bytes hashCount][bitset...]
 func (bloom *BloomFilter) Serialize() []byte {
@@ -114,6 +119,9 @@ func DeserializeBloom(data []byte) (*BloomFilter, error) {
 
 	bitCount := binary.LittleEndian.Uint64(data[0:8])
 	hashCount := binary.LittleEndian.Uint64(data[8:16])
+	if bitCount == 0 || hashCount == 0 || uint64(len(data)-16) != (bitCount+7)/8 {
+		return nil, types.New(types.ErrCorruptedData, "bloom.deserialize", fmt.Errorf("invalid bloom filter header"))
+	}
 
 	bitset := make([]byte, len(data)-16)
 	copy(bitset, data[16:])
@@ -124,9 +132,9 @@ func DeserializeBloom(data []byte) (*BloomFilter, error) {
 	}
 
 	return &BloomFilter{
-		bitCount:           bitCount,
-		hashCount:  		hashCount,
-		bitset:             bitset,
-		hashSeeds:          hashSeeds,
+		bitCount:  bitCount,
+		hashCount: hashCount,
+		bitset:    bitset,
+		hashSeeds: hashSeeds,
 	}, nil
 }

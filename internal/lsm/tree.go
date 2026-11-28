@@ -1,287 +1,441 @@
-// Package lsm implements a Log-Structured Merge Tree (LSM Tree).
+// Package lsm implements the Log-Structured Merge Tree that organises SSTables
+// into levels.
 //
-// Architecture (spec section 1.4 and LSM presentation):
+//	Memtables (managed by the engine) are flushed into level 0.
+//	Level i holds data that is newer than level i+1. Inside a level, a table
+//	with a larger sequence number is newer.
 //
-//   Level 0 (C0) = Memtable (in memory, managed by the engine, NOT this package)
-//   Level 1 (C1) … Ck = SSTables on disk, organised in levels
+// Two compaction strategies are supported:
 //
-//   When the Memtable fills up, the engine calls Insert() with the new SSTable
-//   handle (level 0 in the LSM sense = the freshest disk level).
+//	"size-tiered" – when a level holds MaxTablesPerLevel tables they are all
+//	                merged into one table on the next level (the last level
+//	                is merged in place).
+//	"leveled"     – level 0 is compacted when it holds 4 tables; level i>0 has a
+//	                byte budget of BaseLevelSizeMB·multiplier^(i-1). When it is
+//	                exceeded one table is merged with the overlapping tables of
+//	                level i+1, keeping key ranges inside a level disjoint.
 //
-//   Search proceeds from lower-indexed levels (newer) to higher (older).
-//
-//   Two compaction strategies are supported:
-//     "size-tiered" – merge MaxTablesPerLevel tables per level into Ci+1.
-//     "leveled"     – merge selected table(s) with overlapping tables on Ci+1.
-//
-// All file reads go through the BlockManager (spec section 1.6).
+// All file I/O goes through the Block Manager.
 package lsm
 
 import (
 	"KVengine-NASP/internal/block"
 	"KVengine-NASP/internal/config"
-	"KVengine-NASP/internal/probabilistic"
+	"KVengine-NASP/internal/scan"
+	"KVengine-NASP/internal/sstable"
 	"KVengine-NASP/pkg/types"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
-	"time"
 )
 
-// Tree is the LSM tree. It is safe for concurrent use.
-// Exported because the Compactor interface (interfaces.go) references *Tree.
+// Tree is the LSM tree. The engine serialises access to it.
 type Tree struct {
-	levels    []*Level
-	comp      Compactor
-	cfg       config.Config
-	bm        *block.FileBlockManager
-	blockSize int
-	ps        *probabilistic.ProbabilisticStore
-	counter   uint64
+	levels  [][]*Handle // each level sorted by seq ascending (oldest first)
+	comp    Compactor
+	cfg     config.Config
+	bm      *block.FileBlockManager
+	nextSeq uint64
+
+	openIters     int       // live iterators that may still read table files
+	pendingDelete []*Handle // tables removed from the tree while iterators were open
 }
 
-// NewTree creates a fully initialised LSM Tree using the provided BlockManager
-// and configuration, then reloads any SSTables persisted from a previous run.
-func NewTree(cfg config.Config, bm *block.FileBlockManager, ps *probabilistic.ProbabilisticStore) (*Tree, error) {
+// NewTree creates the tree and reloads every SSTable persisted on disk.
+func NewTree(cfg config.Config, bm *block.FileBlockManager) (*Tree, error) {
 	maxLevels := cfg.LSM.MaxLevels
 	if maxLevels < 1 {
-		maxLevels = 5
-	}
-
-	levels := make([]*Level, maxLevels)
-	for i := range levels {
-		levels[i] = newLevel(i)
+		maxLevels = 1
 	}
 
 	var comp Compactor
 	switch cfg.LSM.Compaction.Strategy {
 	case "leveled":
-		comp = NewLeveledCompactor(
-			cfg.LSM.Compaction.Leveled.BaseLevelSizeMB,
-			cfg.LSM.Compaction.Leveled.LevelSizeMultiplier,
-		)
-	default: // "size-tiered"
+		comp = NewLeveledCompactor(cfg.LSM.Compaction.Leveled.BaseLevelSizeMB, cfg.LSM.Compaction.Leveled.LevelSizeMultiplier)
+	default:
 		comp = NewSizeTieredCompactor(cfg.LSM.Compaction.SizeTiered.MaxTablesPerLevel)
 	}
 
 	t := &Tree{
-		levels:    levels,
-		comp:      comp,
-		cfg:       cfg,
-		bm:        bm,
-		blockSize: cfg.Block.BlockSizeKB * 1024,
-		ps:        ps,
+		levels:  make([][]*Handle, maxLevels),
+		comp:    comp,
+		cfg:     cfg,
+		bm:      bm,
+		nextSeq: 1,
 	}
-
+	if err := os.MkdirAll(cfg.Paths.SSTableDir, 0755); err != nil {
+		return nil, types.New(types.ErrIO, "lsm.NewTree", err)
+	}
 	if err := t.loadFromDisk(); err != nil {
-		return nil, types.New(types.ErrInternal, "lsm.NewTree",
-			fmt.Errorf("reload persisted SSTables: %w", err))
+		return nil, err
 	}
-
 	return t, nil
 }
 
-// ─── engine.LSMTree interface ─────────────────────────────────────────────────
+func (t *Tree) lastLevel() int { return len(t.levels) - 1 }
 
-// Insert adds a new SSTable handle to the appropriate level.
+func (t *Tree) tablePath(level int, seq uint64) string {
+	return filepath.Join(t.cfg.Paths.SSTableDir, fmt.Sprintf("sstable_%d_%020d", level, seq))
+}
+
+// parseTableName extracts level and seq from "sstable_<level>_<seq>".
+func parseTableName(base string) (int, uint64, bool) {
+	parts := strings.Split(base, "_")
+	if len(parts) != 3 || parts[0] != "sstable" {
+		return 0, 0, false
+	}
+	level, err1 := strconv.Atoi(parts[1])
+	seq, err2 := strconv.ParseUint(parts[2], 10, 64)
+	if err1 != nil || err2 != nil || level < 0 {
+		return 0, 0, false
+	}
+	return level, seq, true
+}
+
+// loadFromDisk registers every complete SSTable found in SSTableDir.
+func (t *Tree) loadFromDisk() error {
+	dir := t.cfg.Paths.SSTableDir
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return types.New(types.ErrIO, "lsm.loadFromDisk", err)
+	}
+
+	seen := map[string]bool{}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		var base string
+		switch {
+		case strings.HasSuffix(name, sstable.SingleFileSuffix):
+			base = strings.TrimSuffix(name, sstable.SingleFileSuffix)
+		case strings.HasSuffix(name, sstable.MetaSuffix):
+			base = strings.TrimSuffix(name, sstable.MetaSuffix)
+		default:
+			continue
+		}
+		level, seq, ok := parseTableName(base)
+		if !ok || seen[base] {
+			continue
+		}
+		seen[base] = true
+
+		path := filepath.Join(dir, base)
+		if _, err := sstable.OpenTable(t.bm, path); err != nil {
+			if types.HasCode(err, types.ErrInvalidConfig) {
+				return err
+			}
+			// No valid header: the table was never completed (crash during a
+			// flush or compaction whose inputs were kept). Remove the leftover.
+			fmt.Printf("WARNING: removing incomplete SSTable %s: %v\n", path, err)
+			_ = sstable.DeleteTableFiles(t.bm, path)
+			continue
+		}
+		h, err := t.openHandle(path, level, seq)
+		if err != nil {
+			// A complete table whose metadata is damaged: keep the files for
+			// inspection but do not serve it.
+			fmt.Printf("WARNING: skipping damaged SSTable %s: %v\n", path, err)
+			if seq >= t.nextSeq {
+				t.nextSeq = seq + 1
+			}
+			continue
+		}
+		if seq >= t.nextSeq {
+			t.nextSeq = seq + 1
+		}
+		if h.level > t.lastLevel() {
+			h.level = t.lastLevel()
+		}
+		t.levels[h.level] = append(t.levels[h.level], h)
+	}
+	for i := range t.levels {
+		t.sortLevel(i)
+	}
+	return nil
+}
+
+func (t *Tree) openHandle(path string, level int, seq uint64) (*Handle, error) {
+	tbl, err := sstable.OpenTable(t.bm, path)
+	if err != nil {
+		return nil, err
+	}
+	minKey, maxKey, err := tbl.KeyRange()
+	if err != nil {
+		return nil, err
+	}
+	return &Handle{
+		level:  level,
+		seq:    seq,
+		path:   path,
+		minKey: minKey,
+		maxKey: maxKey,
+		sizeB:  tbl.DiskSize(),
+		table:  tbl,
+	}, nil
+}
+
+func (t *Tree) sortLevel(i int) {
+	sort.Slice(t.levels[i], func(a, b int) bool { return t.levels[i][a].seq < t.levels[i][b].seq })
+}
+
+// newWriter starts a new table at level and returns it with its path and seq.
+func (t *Tree) newWriter(level int, expected int) (*sstable.Writer, string, uint64, error) {
+	seq := t.nextSeq
+	t.nextSeq++
+	path := t.tablePath(level, seq)
+	opts := sstable.OptionsFromConfig(t.cfg.SSTable)
+	opts.ExpectedRecords = expected
+	w, err := sstable.NewWriter(t.bm, path, opts)
+	return w, path, seq, err
+}
+
+func (t *Tree) finishWriter(w *sstable.Writer, path string, level int, seq uint64) (*Handle, error) {
+	if _, err := w.Finish(); err != nil {
+		w.Abort()
+		return nil, err
+	}
+	h, err := t.openHandle(path, level, seq)
+	if err != nil {
+		_ = sstable.DeleteTableFiles(t.bm, path)
+		return nil, err
+	}
+	return h, nil
+}
+
+// WriteTable writes sorted, unique records into a new table at the given level.
+// The table is not visible until it is passed to Insert.
+func (t *Tree) WriteTable(records []types.Record, level int) (*Handle, error) {
+	if len(records) == 0 {
+		return nil, types.New(types.ErrSSTable, "lsm.WriteTable", fmt.Errorf("no records to write"))
+	}
+	if level < 0 || level > t.lastLevel() {
+		level = 0
+	}
+	w, path, seq, err := t.newWriter(level, len(records))
+	if err != nil {
+		return nil, err
+	}
+	for _, rec := range records {
+		if err := w.Add(rec); err != nil {
+			w.Abort()
+			return nil, err
+		}
+	}
+	return t.finishWriter(w, path, level, seq)
+}
+
+// Insert registers a table produced by WriteTable.
 func (t *Tree) Insert(table interface {
 	Level() int
 	Path() string
 	MinKey() string
 	MaxKey() string
 }) error {
-	li := table.Level()
-	if li < 0 || li >= len(t.levels) {
-		li = 0
+	h, ok := table.(*Handle)
+	if !ok {
+		var err error
+		if _, exists := sstable.TableExists(table.Path()); !exists {
+			return types.New(types.ErrSSTable, "lsm.Insert", fmt.Errorf("no SSTable at %s", table.Path()))
+		}
+		seq := t.nextSeq
+		t.nextSeq++
+		h, err = t.openHandle(table.Path(), table.Level(), seq)
+		if err != nil {
+			return err
+		}
 	}
-
-	singleFile := t.cfg.SSTable.SingleFile
-	var dataSuffix string
-	if singleFile {
-		dataSuffix = ".sst.data"
-	} else {
-		dataSuffix = ".data"
+	if h.level < 0 || h.level > t.lastLevel() {
+		h.level = 0
 	}
-
-	var sizeB int64
-	if info, err := os.Stat(table.Path() + dataSuffix); err == nil {
-		sizeB = info.Size()
-	}
-
-	h := newHandle(li, table.Path(), table.MinKey(), table.MaxKey(), sizeB, singleFile)
-	t.levels[li].add(h)
+	t.levels[h.level] = append(t.levels[h.level], h)
+	t.sortLevel(h.level)
 	return nil
 }
 
-// Search looks up key in the LSM tree.
-// Levels are searched from L0 (newest) upward, newest-first within each level.
+// ordered returns all tables newest first: level 0 (newest seq first), then level 1, …
+func (t *Tree) ordered() []*Handle {
+	var out []*Handle
+	for _, level := range t.levels {
+		for i := len(level) - 1; i >= 0; i-- {
+			out = append(out, level[i])
+		}
+	}
+	return out
+}
+
+// Search returns the newest version of key (tombstones included).
 func (t *Tree) Search(key string) (types.Record, bool, error) {
-	for _, l := range t.levels {
-		// Search newest-first within each level.
-		for i := len(l.tables) - 1; i >= 0; i-- {
-			rec, found, err := searchTable(t.bm, t.blockSize, l.tables[i], key)
-			if err != nil {
-				return types.Record{}, false, types.New(types.ErrSSTable, "lsm.Search",
-					fmt.Errorf("search table %s: %w", l.tables[i].path, err))
-			}
-			if found {
-				return rec, true, nil
-			}
+	for _, h := range t.ordered() {
+		if !h.mayContain(key) {
+			continue
+		}
+		rec, found, err := h.table.Get(key)
+		if err != nil {
+			return types.Record{}, false, types.New(types.ErrSSTable, "lsm.Search",
+				fmt.Errorf("search %s: %w", h.path, err))
+		}
+		if found {
+			return rec, true, nil
 		}
 	}
 	return types.Record{}, false, nil
 }
 
-// PrefixScan returns all live records whose key starts with prefix,
-// merged across all levels (newest version of each key wins).
-func (t *Tree) PrefixScan(prefix string) ([]types.Record, error) {
-	return t.collectMerged(func(h *Handle) ([]types.Record, error) {
-		return prefixScanTable(t.bm, t.blockSize, h, prefix)
-	})
-}
+type tableSource struct{ it *sstable.Iterator }
 
-// RangeScan returns all live records with keys in [min, max].
-func (t *Tree) RangeScan(min, max string) ([]types.Record, error) {
-	return t.collectMerged(func(h *Handle) ([]types.Record, error) {
-		return rangeScanTable(t.bm, t.blockSize, h, min, max)
-	})
-}
+func (s tableSource) Next() (types.Record, bool, error) { return s.it.Next() }
+func (s tableSource) Close()                            { s.it.Close() }
 
-// Compact checks every level and runs the configured compaction strategy.
-func (t *Tree) Compact() error {
-	for i, l := range t.levels {
-		if i == len(t.levels)-1 {
-			break
-		}
-		if t.comp.ShouldCompact(l) {
-			if err := t.comp.Compact(t, i); err != nil {
-				return types.New(types.ErrCompaction, "lsm.Compact",
-					fmt.Errorf("compact level %d: %w", i, err))
-			}
-		}
-	}
-	return nil
-}
-
-// ─── Internal helpers ─────────────────────────────────────────────────────────
-
-func (t *Tree) collectMerged(scanFn func(*Handle) ([]types.Record, error)) ([]types.Record, error) {
-	best := make(map[string]types.Record)
-
-	for _, l := range t.levels {
-		for _, h := range l.tables {
-			recs, err := scanFn(h)
-			if err != nil {
-				return nil, err
-			}
-			for _, rec := range recs {
-				if ex, ok := best[rec.Key]; !ok || rec.Timestamp > ex.Timestamp {
-					best[rec.Key] = rec
-				}
-			}
-		}
-	}
-
-	now := time.Now().UnixNano()
-	out := make([]types.Record, 0, len(best))
-	for _, rec := range best {
-		if rec.Tombstone {
+// Sources returns one ordered source per table (newest first) starting at key
+// start. While the sources are in use the caller must hold an iterator
+// reference (AcquireIterator/ReleaseIterator) so compaction cannot delete files.
+func (t *Tree) Sources(start string) []scan.Source {
+	var out []scan.Source
+	for _, h := range t.ordered() {
+		if h.maxKey < start {
 			continue
 		}
-		if rec.TTL > 0 && now > rec.Timestamp+rec.TTL {
-			continue
+		out = append(out, tableSource{it: h.table.NewIterator(start)})
+	}
+	return out
+}
+
+// AcquireIterator pins the current table files until ReleaseIterator.
+func (t *Tree) AcquireIterator() { t.openIters++ }
+
+// ReleaseIterator unpins table files and deletes tables compacted meanwhile.
+func (t *Tree) ReleaseIterator() {
+	if t.openIters > 0 {
+		t.openIters--
+	}
+	if t.openIters == 0 && len(t.pendingDelete) > 0 {
+		deleteOldestFirst(t.pendingDelete)
+		t.pendingDelete = nil
+	}
+}
+
+func (t *Tree) liveScan(start string, bounds scan.Bounds) ([]types.Record, error) {
+	t.AcquireIterator()
+	it := scan.NewLiveIterator(scan.NewMergeIterator(t.Sources(start)), bounds, nil, t.ReleaseIterator)
+	defer it.Close()
+	var out []types.Record
+	for {
+		rec, ok, err := it.Next()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return out, nil
 		}
 		out = append(out, rec)
 	}
-	return out, nil
 }
 
-// nextPath generates a unique file-path prefix for a new SSTable.
-// Format: <SSTableDir>/sstable_<level>_<timestamp>_<counter>
-//
-// loadFromDisk parses the level from parts[1] when splitting on "_",
-// so the "sstable" prefix + level must always be the first two "_"-separated
-// tokens. The timestamp and counter follow.
-func (t *Tree) nextPath(li int) string {
-	t.counter++
-	ts := time.Now().UnixNano()
-	dir := t.cfg.Paths.SSTableDir
-	_ = os.MkdirAll(dir, 0755)
-	return filepath.Join(dir, fmt.Sprintf("sstable_%d_%d_%d", li, ts, t.counter))
+// PrefixScan returns the live records (newest version, no tombstones/expired)
+// whose key starts with prefix, in ascending key order.
+func (t *Tree) PrefixScan(prefix string) ([]types.Record, error) {
+	return t.liveScan(prefix, scan.Bounds{Prefix: prefix})
 }
 
-// loadFromDisk scans SSTableDir for SSTable data files and registers their
-// handles so the tree reflects persisted state after a restart.
-//
-// Sentinel suffix (identifies exactly one SSTable file on disk):
-//   singleFile=true  → ".sst.data"
-//   singleFile=false → ".data"
-//
-// After stripping the sentinel from the filename we get the clean base name,
-// e.g. "sstable_0_1234567890_1" (no ".sst" leftover). The full base path is
-// then filepath.Join(dir, baseName).
-//
-// Level is parsed from baseName: "sstable_<level>_<timestamp>_<counter>"
-// → SplitN on "_" gives ["sstable", "<level>", ...] → parts[1].
-func (t *Tree) loadFromDisk() error {
-	dir := t.cfg.Paths.SSTableDir
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return nil // first run
+// RangeScan returns the live records with keys in [min, max], ascending.
+func (t *Tree) RangeScan(min, max string) ([]types.Record, error) {
+	if min > max {
+		return nil, nil
 	}
-	if err != nil {
-		return types.New(types.ErrIO, "lsm.loadFromDisk",
-			fmt.Errorf("read SSTable dir %s: %w", dir, err))
-	}
-
-	singleFile := t.cfg.SSTable.SingleFile
-
-	// The sentinel is the complete suffix we look for and strip.
-	// singleFile=true:  "sstable_0_123_1.sst.data"  → strip ".sst.data"  → "sstable_0_123_1"
-	// singleFile=false: "sstable_0_123_1.data"       → strip ".data"      → "sstable_0_123_1"
-	var sentinel string
-	if singleFile {
-		sentinel = ".sst.data"
-	} else {
-		sentinel = ".data"
-	}
-
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, sentinel) {
-			continue
-		}
-
-		// Clean base name, e.g. "sstable_0_1234567890_1"
-		baseName := strings.TrimSuffix(name, sentinel)
-		fullPath := filepath.Join(dir, baseName)
-
-		// Parse level: "sstable_<level>_<timestamp>_<counter>"
-		// SplitN limit=3 gives ["sstable", "<level>", "<rest>"]
-		li := 0
-		parts := strings.SplitN(baseName, "_", 3)
-		if len(parts) >= 2 {
-			fmt.Sscanf(parts[1], "%d", &li)
-		}
-		if li < 0 || li >= len(t.levels) {
-			li = 0
-		}
-
-		// Build a temporary handle to get the correct index path.
-		tmp := newHandle(li, fullPath, "", "", 0, singleFile)
-		min, max := indexKeyRange(t.bm, tmp.IndexPath())
-
-		var sizeB int64
-		if info, err := os.Stat(tmp.DataPath()); err == nil {
-			sizeB = info.Size()
-		}
-
-		t.levels[li].add(newHandle(li, fullPath, min, max, sizeB, singleFile))
-		// fmt.Printf("[lsm] loaded SSTable level=%d path=%s min=%q max=%q\n", li, fullPath, min, max)
-	}
-	return nil
+	return t.liveScan(min, scan.Bounds{Max: max, HasMax: true})
 }
 
-// Levels returns the slice of levels (needed by Compactor.Compact).
-func (t *Tree) Levels() []*Level { return t.levels }
+// Compact runs the configured strategy until no level needs compaction.
+func (t *Tree) Compact() error {
+	for round := 0; round < 10000; round++ {
+		did := false
+		for li := range t.levels {
+			if t.comp.ShouldCompact(t, li) {
+				if err := t.comp.Compact(t, li); err != nil {
+					return types.New(types.ErrCompaction, "lsm.Compact",
+						fmt.Errorf("compact level %d: %w", li, err))
+				}
+				did = true
+				break
+			}
+		}
+		if !did {
+			return nil
+		}
+	}
+	return types.New(types.ErrCompaction, "lsm.Compact", fmt.Errorf("compaction did not converge"))
+}
+
+// removeTables unregisters tables and deletes their files (deferred while iterators are open).
+func (t *Tree) removeTables(hs []*Handle) {
+	drop := make(map[*Handle]bool, len(hs))
+	for _, h := range hs {
+		drop[h] = true
+	}
+	for li := range t.levels {
+		kept := t.levels[li][:0]
+		for _, h := range t.levels[li] {
+			if !drop[h] {
+				kept = append(kept, h)
+			}
+		}
+		t.levels[li] = kept
+	}
+	if t.openIters > 0 {
+		t.pendingDelete = append(t.pendingDelete, hs...)
+		return
+	}
+	deleteOldestFirst(hs)
+}
+
+// deleteOldestFirst deletes tables from the oldest (deepest level, lowest seq)
+// to the newest. If the process stops midway, the tables left behind are the
+// newest ones, which still shadow everything correctly (an older value can
+// never outlive the newer tombstone that hid it).
+func deleteOldestFirst(hs []*Handle) {
+	hs = append([]*Handle(nil), hs...)
+	sort.Slice(hs, func(i, j int) bool {
+		if hs[i].level != hs[j].level {
+			return hs[i].level > hs[j].level
+		}
+		return hs[i].seq < hs[j].seq
+	})
+	for _, h := range hs {
+		if err := h.table.Delete(); err != nil {
+			fmt.Printf("WARNING: failed to delete SSTable %s: %v\n", h.path, err)
+		}
+	}
+}
+
+// Handles returns all registered tables, newest first.
+func (t *Tree) Handles() []*Handle { return t.ordered() }
+
+// LevelInfo summarises one level.
+type LevelInfo struct {
+	Level   int
+	Tables  int
+	Bytes   int64
+	Records uint64
+}
+
+// LevelStats returns per-level statistics.
+func (t *Tree) LevelStats() []LevelInfo {
+	out := make([]LevelInfo, len(t.levels))
+	for i, level := range t.levels {
+		out[i].Level = i
+		out[i].Tables = len(level)
+		for _, h := range level {
+			out[i].Bytes += h.sizeB
+			out[i].Records += h.table.RecordCount()
+		}
+	}
+	return out
+}

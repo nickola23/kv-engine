@@ -2,6 +2,7 @@
 package engine
 
 import (
+	"KVengine-NASP/internal/backup"
 	"KVengine-NASP/internal/block"
 	"KVengine-NASP/internal/cache"
 	"KVengine-NASP/internal/lsm"
@@ -12,91 +13,76 @@ import (
 	"KVengine-NASP/pkg/types"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 )
 
-// initialize sets up all engine components.
+// initialize sets up (or, after a restore, re-creates) all engine components
+// from the files on disk.
 func (e *KVEngine) initialize() error {
+	cfg := e.config
 	if err := e.ensureDirectories(); err != nil {
 		return types.New(types.ErrIO, "initialize", fmt.Errorf("failed to create directories: %w", err))
 	}
 
-	blockSizeBytes := uint64(e.config.Block.BlockSizeKB * 1024)
-	blockCacheCapacity := e.config.BlockCache.MaxBlocks
-
 	var err error
-	e.blockMgr, err = block.NewFileBlockManager(blockSizeBytes, blockCacheCapacity)
+	e.blockMgr, err = block.NewFileBlockManager(uint64(cfg.Block.BlockSizeKB*1024), cfg.BlockCache.MaxBlocks)
 	if err != nil {
-		return types.New(types.ErrInvalidConfig, "initialize", fmt.Errorf("failed to create block manager: %w", err))
+		return err
 	}
 
-	if e.config.Cache.Enabled {
-		e.cache = cache.NewLRUCache(e.config.Cache.MaxEntries)
+	e.cache = nil
+	if cfg.Cache.Enabled {
+		e.cache = cache.NewLRUCache(cfg.Cache.MaxEntries)
 	}
 
-	walBlockManager, err := block.NewFileBlockManager(uint64(e.config.WAL.SegmentBlockSize), blockCacheCapacity)
+	// The WAL gets its own block manager because its block size is configured
+	// separately. The WAL fsyncs every record before it is acknowledged.
+	e.walBM, err = block.NewFileBlockManager(uint64(cfg.WAL.SegmentBlockSize), cfg.BlockCache.MaxBlocks)
 	if err != nil {
-		return types.New(types.ErrInvalidConfig, "initialize", fmt.Errorf("failed to create WAL block manager: %w", err))
+		return err
 	}
-
-	//   OpenWAL loads existing segments from disk or creates a new WAL if none exists.
-	e.wal, err = wal.OpenWAL(
-		e.config.Paths.WALDir,
-		uint64(e.config.WAL.SegmentBlockSize),
-		uint64(e.config.WAL.SegmentMaxRecords),
-		walBlockManager,
-	)
+	e.wal, err = wal.OpenWAL(cfg.Paths.WALDir, uint64(cfg.WAL.SegmentBlockSize), uint64(cfg.WAL.SegmentMaxRecords), e.walBM)
 	if err != nil {
 		return types.New(types.ErrWAL, "initialize", fmt.Errorf("failed to open WAL: %w", err))
 	}
 
-	e.activeMemtable = memtable.New(e.config.Memtable)
+	e.activeMemtable = memtable.New(cfg.Memtable)
+	e.activeFirstSeg = -1
+	e.immutableMemtables = nil
+	e.immutableFirstSegs = nil
+	e.applyFloor = -1
 
-	hashSeed := uint64(12345)
-	e.probabilisticStore = probabilistic.NewProbabilisticStore(hashSeed)
+	e.probabilisticStore = probabilistic.NewProbabilisticStore(12345)
 
-	lsmTree, err := lsm.NewTree(*e.config, e.blockMgr, e.probabilisticStore)
+	e.tree, err = lsm.NewTree(*cfg, e.blockMgr)
 	if err != nil {
 		return types.New(types.ErrInternal, "initialize", fmt.Errorf("failed to create LSM tree: %w", err))
 	}
-	e.lsmTree = &LSMTreeAdapter{tree: lsmTree}
+	e.lsmTree = &LSMTreeAdapter{tree: e.tree}
+	e.sstableWriter = &EngineSSTableWriter{tree: e.tree}
+	e.sstableReader = &EngineSSTableReader{tree: e.tree, blockMgr: e.blockMgr}
 
-	e.sstableWriter = NewEngineSSTableWriter(e.config, e.blockMgr, &e.sstableCounter)
-	e.sstableReader = NewEngineSSTableReader(e.config, e.blockMgr)
-	
+	if e.snapshotMgr == nil { // in-memory snapshots survive a restore
+		e.snapshotMgr = backup.NewSnapshotManager(&snapshotSource{e: e})
+	}
+	e.checkpointMgr = backup.NewCheckpointManager(cfg.Paths.SSTableDir, cfg.Paths.CheckpointDir, cfg.Paths.WALDir)
+	e.fullBackupMgr = backup.NewBackupManager(cfg.Paths.SSTableDir, cfg.Paths.WALDir, filepath.Join(cfg.Paths.BackupDir, "full"))
+	e.incrementalMgr = backup.NewIncrementalBackupManager(cfg.Paths.SSTableDir, cfg.Paths.WALDir, filepath.Join(cfg.Paths.BackupDir, "incremental"))
 
-	// WAL replay — restores the memtable from the previous session.
-	// This now works correctly because we use OpenWAL above.
+	// Restore the memtables from the previous session.
 	if err := e.replayWAL(); err != nil {
 		return types.New(types.ErrWAL, "initialize", fmt.Errorf("failed to replay WAL: %w", err))
 	}
 
-	if err := e.loadTokenBucket(); err != nil {
-		if err.Error() == "tocken_bucket not found" {
-			if e.config.RateLimit.Enabled {
-				e.rateLimiter = rate.NewTokenBucket(
-					e.config.RateLimit.Tokens,
-					time.Duration(e.config.RateLimit.RefillIntervalMs)*time.Millisecond,
-				)
-			}
-		} else{
-			return types.New(types.ErrInternal, "initialize", fmt.Errorf("failed to load token bucket: %w", err))
-		}
-	}
-
+	e.loadTokenBucket()
 	return nil
 }
 
 // ensureDirectories creates all required directories.
 func (e *KVEngine) ensureDirectories() error {
-	dirs := []string{
-		e.config.Paths.DataDir,
-		e.config.Paths.WALDir,
-		e.config.Paths.SSTableDir,
-		e.config.Paths.BackupDir,
-		e.config.Paths.CheckpointDir,
-	}
-	for _, dir := range dirs {
+	p := e.config.Paths
+	for _, dir := range []string{p.DataDir, p.WALDir, p.SSTableDir, p.BackupDir, p.CheckpointDir} {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return err
 		}
@@ -104,29 +90,56 @@ func (e *KVEngine) ensureDirectories() error {
 	return nil
 }
 
-// replayWAL reads all records from WAL and restores memtable state.
+// replayWAL re-applies every record still in the WAL to the memtables,
+// preserving the original timestamps, TTLs and tombstones.
 func (e *KVEngine) replayWAL() error {
-	records, err := e.wal.Replay()
+	logged, err := e.wal.ReplayWithSegments()
 	if err != nil {
 		return types.New(types.ErrWAL, "replayWAL", err)
 	}
-
-	// fmt.Printf("DEBUG replayWAL: got %d records from WAL\n", len(records))
-	for _, walRecord := range records {
-		tombstone := len(walRecord.Value) == 0
-		ttl := int64(0)
-
-		if e.activeMemtable.IsFull() {
-			if err := e.performFlush(); err != nil {
-				return types.New(types.ErrInternal, "Put", fmt.Errorf("flush failed: %w", err))
-			}
-		}
-
-		if err := e.activeMemtable.Put(walRecord.Key, walRecord.Value, tombstone, ttl); err != nil {
+	for _, lr := range logged {
+		if err := e.applyRecords([]types.Record{lr.Record}, lr.SegmentID); err != nil {
 			return types.New(types.ErrMemtable, "replayWAL",
-				fmt.Errorf("failed to replay record %s: %w", walRecord.Key, err))
+				fmt.Errorf("failed to replay record %q: %w", lr.Record.Key, err))
 		}
 	}
-
 	return nil
+}
+
+// loadTokenBucket restores the persisted rate-limiter state (or starts a full bucket).
+func (e *KVEngine) loadTokenBucket() {
+	cfg := e.config.RateLimit
+	if !cfg.Enabled {
+		e.rateLimiter = nil
+		return
+	}
+	interval := time.Duration(cfg.RefillIntervalMs) * time.Millisecond
+
+	data, found, err := e.internalGet(tokenBucketKey)
+	if err == nil && found {
+		tb := &rate.TokenBucket{}
+		if derr := tb.Deserialize(data); derr == nil {
+			tb.SetRefillInterval(interval)
+			tb.SetCapacity(cfg.Tokens)
+			e.rateLimiter = tb
+			return
+		} else {
+			fmt.Printf("WARNING: token bucket state corrupted, starting fresh: %v\n", derr)
+		}
+	}
+	e.rateLimiter = rate.NewTokenBucket(cfg.Tokens, interval)
+}
+
+// saveTokenBucket stores the bucket state as a hidden system record. It goes
+// through the normal WAL + memtable path but bypasses the rate limiter.
+func (e *KVEngine) saveTokenBucket() error {
+	tb, ok := e.rateLimiter.(*rate.TokenBucket)
+	if !ok {
+		return nil // custom limiter: unknown serialization
+	}
+	data, err := tb.Serialize()
+	if err != nil {
+		return err
+	}
+	return e.logAndApply(wal.NewRecord(tokenBucketKey, data, false, e.nextTimestamp(), 0))
 }

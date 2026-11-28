@@ -14,27 +14,27 @@ type cacheEntry struct {
 	data []byte
 }
 
-/*	contains maximum capacity, map of cacheEntries for fast access,
-	and Least Recently Used list of cacheEntries
-*/
+// BlockCache is an LRU cache of disk blocks. It contains the maximum capacity,
+// a map of entries for fast access and a recency list (front = most recent).
+// It is not safe for concurrent use; FileBlockManager serialises access.
 type BlockCache struct {
-	capacity 	int
-	items    	map[blockKey]*list.Element
-	lru 		*list.List
+	capacity int
+	items    map[blockKey]*list.Element
+	lru      *list.List
 }
 
 func NewBlockCache(capacity int) *BlockCache {
+	if capacity <= 0 {
+		capacity = 1
+	}
 	return &BlockCache{
 		capacity: capacity,
-		items: make(map[blockKey]*list.Element),
-		lru: list.New(),
+		items:    make(map[blockKey]*list.Element),
+		lru:      list.New(),
 	}
 }
 
-
-// Check if key exists in the map
-// Moves cacheEntry to the top of the list which gives it the highest priority and returns data, true if the key exists
-// If the key doesn't exist returns nil, false
+// Get returns the cached block and marks it as most recently used.
 func (c *BlockCache) Get(path string, block BlockID) ([]byte, bool) {
 	key := blockKey{path, block}
 
@@ -46,11 +46,7 @@ func (c *BlockCache) Get(path string, block BlockID) ([]byte, bool) {
 	return nil, false
 }
 
-// Put adds a block to the cache.
-// Checks if the block already exists in the map, if it does, updates its value and moves it to the top of the list.
-// If it doesn't exist, checks if the length of the list is greater than capacity.
-// If it is, deletes the last (least used) element from both list and the map.
-// Finally, adds new cacheEntry to the top of the list and in the map.
+// Put adds or replaces a block, evicting the least recently used block when full.
 func (c *BlockCache) Put(path string, block BlockID, data []byte) {
 	key := blockKey{path, block}
 
@@ -68,8 +64,35 @@ func (c *BlockCache) Put(path string, block BlockID, data []byte) {
 	}
 
 	el := c.lru.PushFront(&cacheEntry{
-		key: key,
+		key:  key,
 		data: data,
 	})
 	c.items[key] = el
+}
+
+// RemovePath drops every cached block that belongs to path. It must be called
+// whenever a file is deleted or replaced, otherwise a later file created under
+// the same name would be served stale blocks.
+func (c *BlockCache) RemovePath(path string) {
+	for key, el := range c.items {
+		if key.path == path {
+			c.lru.Remove(el)
+			delete(c.items, key)
+		}
+	}
+}
+
+// RemovePathBlock drops one cached block.
+func (c *BlockCache) RemovePathBlock(path string, block BlockID) {
+	key := blockKey{path, block}
+	if el, ok := c.items[key]; ok {
+		c.lru.Remove(el)
+		delete(c.items, key)
+	}
+}
+
+// Clear empties the cache.
+func (c *BlockCache) Clear() {
+	c.items = make(map[blockKey]*list.Element)
+	c.lru.Init()
 }

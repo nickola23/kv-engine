@@ -6,8 +6,8 @@
 package engine
 
 import (
-	"KVengine-NASP/pkg/types"
 	"KVengine-NASP/internal/wal"
+	"KVengine-NASP/pkg/types"
 )
 
 type Engine interface {
@@ -38,6 +38,7 @@ type WAL interface {
 
 type Memtable interface {
 	Put(key string, value []byte, tombstone bool, ttl int64) error
+	PutRecord(rec types.Record) error
 	Get(key string) (types.Record, bool)
 	Size() int
 	Flush() ([]types.Record, error)

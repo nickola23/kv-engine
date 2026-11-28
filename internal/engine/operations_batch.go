@@ -7,58 +7,75 @@ import (
 	"fmt"
 )
 
-// BatchWrite performs multiple writes atomically
+// BatchWrite applies several puts/deletes atomically: they are written to the
+// WAL as one single record, so after a crash either all or none of them are
+// recovered. Entries with Tombstone=true are deletes; TTL is honoured for puts.
 func (e *KVEngine) BatchWrite(entries []types.Record) error {
-	if e.closed {
-		return types.New(types.ErrInternal, "BatchWrite", fmt.Errorf("engine is closed"))
-	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 
-	for _, record := range entries {
-		walRecord := wal.NewRecord(record.Key, record.Value, false)
-		if err := e.wal.Append(walRecord); err != nil {
-			return types.New(types.ErrWAL, "BatchWrite", fmt.Errorf("batch WAL append failed: %w", err))
+	if err := e.checkOpen("BatchWrite"); err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	for _, rec := range entries {
+		if err := validateWriteKey("BatchWrite", rec.Key); err != nil {
+			return err
 		}
 	}
+	if err := e.allow("BatchWrite"); err != nil {
+		return err
+	}
 
-	for _, record := range entries {
-		if err := e.activeMemtable.Put(record.Key, record.Value, record.Tombstone, record.TTL); err != nil {
-			return types.New(types.ErrMemtable, "BatchWrite", fmt.Errorf("batch memtable put failed: %w", err))
-		}
-
-		if e.cache != nil {
-			if record.Tombstone {
-				e.cache.Delete(record.Key)
-			} else {
-				e.cache.Put(record.Key, record.Value)
+	batch := make([]types.Record, len(entries))
+	for i, rec := range entries {
+		out := types.Record{Key: rec.Key, Timestamp: e.nextTimestamp()}
+		if rec.Tombstone {
+			out.Tombstone = true
+		} else {
+			out.Value = copyBytes(rec.Value)
+			if rec.TTL > 0 {
+				out.TTL = rec.TTL
 			}
 		}
+		batch[i] = out
 	}
-
-	if e.activeMemtable.IsFull() {
-		if err := e.performFlush(); err != nil {
-			return types.New(types.ErrInternal, "BatchWrite", fmt.Errorf("flush failed: %w", err))
-		}
-	}
-
-	return nil
+	return e.logAndApply(wal.NewBatchRecord(batch, batch[0].Timestamp))
 }
 
-// DeleteRange deletes all keys in [min, max] range
+// DeleteRange atomically deletes every live key in [min, max] (one WAL record).
+// Probabilistic structures are not affected; use their delete operation.
 func (e *KVEngine) DeleteRange(min string, max string) error {
-	if e.closed {
-		return types.New(types.ErrInternal, "DeleteRange", fmt.Errorf("engine is closed"))
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if err := e.checkOpen("DeleteRange"); err != nil {
+		return err
+	}
+	if min > max {
+		return types.New(types.ErrInvalidArg, "DeleteRange", fmt.Errorf("min %q is greater than max %q", min, max))
+	}
+	if err := e.allow("DeleteRange"); err != nil {
+		return err
 	}
 
-	records, err := e.RangeScan(min, max, 1, -1)
+	start, bounds := rangeBounds(min, max)
+	records, err := e.collectPage(start, bounds, 1, -1)
 	if err != nil {
 		return types.New(types.ErrInternal, "DeleteRange", fmt.Errorf("range scan failed: %w", err))
 	}
 
-	for _, record := range records {
-		if err := e.Delete(record.Key); err != nil {
-			return types.New(types.ErrInternal, "DeleteRange", fmt.Errorf("delete failed for key %s: %w", record.Key, err))
+	var batch []types.Record
+	for _, rec := range records {
+		if isProbabilisticKey(rec.Key) {
+			continue
 		}
+		batch = append(batch, types.Record{Key: rec.Key, Tombstone: true, Timestamp: e.nextTimestamp()})
 	}
-
-	return nil
+	if len(batch) == 0 {
+		return nil
+	}
+	return e.logAndApply(wal.NewBatchRecord(batch, batch[0].Timestamp))
 }
