@@ -7,25 +7,26 @@
     "CheckpointDir": "data/checkpoints"
   },
   "WAL": {
-    "SegmentMaxRecords": 2,
+    "SegmentMaxRecords": 256,
     "SegmentBlockSize": 4096,
     "EnableCRC": true
   },
   "Memtable": {
     "Implementation": "skiplist",
-    "MaxEntries": 2,
-    "TableCount": 1
+    "MaxEntries": 1000,
+    "MaxSizeKB": 4096,
+    "TableCount": 2
   },
   "SSTable": {
     "BlockSizeKB": 4,
-    "SummaryStep": 5,
+    "SummaryStep": 10,
     "SingleFile": true,
     "CompressionEnabled": false,
     "DeltaEncoding": true,
     "VarintEncoding": true
   },
   "LSM": {
-    "MaxLevels": 5,
+    "MaxLevels": 4,
     "Compaction": {
       "Strategy": "size-tiered",
       "SizeTiered": {
@@ -39,7 +40,7 @@
   },
   "Cache": {
     "Enabled": true,
-    "MaxEntries": 2
+    "MaxEntries": 1000
   },
   "Block": {
     "PageSizeKB": 4,
@@ -50,19 +51,19 @@
   },
   "RateLimit": {
     "Enabled": true,
-    "Tokens": 2,
-    "RefillIntervalMs": 60000
+    "Tokens": 100,
+    "RefillIntervalMs": 1000
   },
   "Backup": {
-    "Enabled": false
+    "Enabled": true
   },
   "Snapshots": {
-    "Enabled": false
+    "Enabled": true
   },
   "Scan": {
     "DefaultPageSize": 100
   },
   "Probabilistic": {
-    "Enabled": false
+    "Enabled": true
   }
 }
